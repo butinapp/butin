@@ -3,6 +3,7 @@ import { expect, test } from 'vitest'
 
 import {
   buildDigitalOceanBillingTab,
+  fetchBillingHistory,
   buildDigitalOceanHistory,
   buildDigitalOceanSummary,
   buildDigitalOceanUsage,
@@ -180,6 +181,30 @@ test('the sample meters facets the plugin actually requests, and scales with the
 
   expect(large.history.length).toBeGreaterThanOrEqual(small.history.length)
   expect(small.team.urn.startsWith('do:team:')).toBe(true)
+})
+
+test('the history walk pages until a short page, with or without a declared total', async () => {
+  const page = (n: number, total?: number) => ({
+    listBillingHistory: {
+      billing_history: Array.from({ length: n }, (_, i) => ({ description: `row ${i}`, amount: '1.00' })),
+      ...(total === undefined ? {} : { meta: { total } })
+    }
+  })
+  const walk = async (pages: ReturnType<typeof page>[]) => {
+    let calls = 0
+    // client.graphql hands back the unwrapped payload, so the stub answers with one page per call.
+    const ctx = { client: { graphql: async () => pages[calls++] } } as unknown as Parameters<
+      typeof fetchBillingHistory
+    >[0]
+
+    return { rows: await fetchBillingHistory(ctx, 'https://api.test/graphql'), calls }
+  }
+
+  // A response that omits meta.total must still page — the walk keys off the page size, not the total.
+  expect(await walk([page(100), page(100), page(7)])).toMatchObject({ calls: 3 })
+  expect((await walk([page(100), page(7)])).rows).toHaveLength(107)
+  // A declared total ends the walk one request early.
+  expect(await walk([page(100, 100)])).toMatchObject({ calls: 1 })
 })
 
 // --- billing history ---
