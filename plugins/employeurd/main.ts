@@ -110,7 +110,7 @@ const loadAllListPages = async (ctx: CollectContext, url: string, tableId: strin
     const response = await ctx.client.request<ArrayBuffer>({
       url: new URL(pager.action, url).toString(),
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: ORIGIN },
       body: body.toString(),
       referer: url,
       responseType: 'arraybuffer',
