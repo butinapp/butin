@@ -6,6 +6,7 @@ import {
   type CollectContext
 } from '@butinapp/sdk'
 import { capabilityResult, table, type CapabilityResult } from '@butinapp/sdk/data'
+import { DateTime } from '@butinapp/sdk/libs'
 import {
   billing,
   keys,
@@ -20,8 +21,10 @@ import {
   byDayDesc,
   centsToMajor,
   currentMonthKey,
-  epochMsDay,
   epochSecDay,
+  getReportingZone,
+  isoDay,
+  isPdfBytes,
   monthMinus,
   round2
 } from '@butinapp/sdk/util'
@@ -47,26 +50,26 @@ import { sampleOpenaiBilling, sampleOpenaiKeys, sampleOpenaiMembers } from './sa
 // Summary + Billing + Usage share one billing fetch (the query cache dedupes it).
 //
 // AUTH is a minted JWT: the durable session is the platform.openai.com cookie (it carries cf_clearance),
-// but the API needs a short-lived `sess-` token minted from an auth0 access_token. The browser keeps that
-// access_token in localStorage (auth0 SPA), so Magic Login captures it (storeAs 'accessToken'); resolve()
-// then POSTs /dashboard/onboarding/login with `Authorization: Bearer <accessToken>` + body {app:'api'} to
-// mint the `sess-` token (and the org list). Each per-org GET carries `openai-organization: <orgId>`.
+// but the API needs a short-lived `sess-` token minted from the platform's OAuth access_token. The SPA keeps
+// its token set in localStorage under `oai-auth:onboard`, so Magic Login captures `.accessToken` from it
+// (storeAs 'accessToken'); resolve() then POSTs /v1/dashboard/onboarding/login with
+// `Authorization: Bearer <accessToken>` + body {app:'api'} to mint the `sess-` token (and the org list). Each
+// per-org GET carries `openai-organization: <orgId>`.
 //
 // TRANSPORT needs the browser engine → Electron net.request. On that transport `origin`/`sec-fetch-*` are
 // forbidden headers (→ net::ERR_FAILED) — only `referer` is settable — so we never declare Origin.
 //
-// MONEY: invoice totals + usage line-item costs are in CENTS (Stripe) → centsToMajor. Subscription *_usd
-// limits are already dollars. The `sess-` mint + the dynamic auth0 localStorage clientId are the parts that
-// need live verification (see resolve / session).
+// MONEY: invoice totals are in CENTS → centsToMajor. The costs report's `amount.value` and the subscription
+// *_usd limits are already dollars.
 
 // ── constants ───────────────────────────────────────────────────────────────────────
 
 const API = 'https://api.openai.com'
 const REFERER = 'https://platform.openai.com/'
-// The auth0 SPA stores the platform access_token under a key shaped
-// `@@auth0spajs@@::<clientId>::https://api.openai.com/v1::openid profile email …`. The clientId is dynamic,
-// so Magic Login matches by these substrings (key prefix + the API audience) and reads `.body.access_token`.
-const ACCESS_TOKEN_KEY_INCLUDES = ['@@auth0spajs@@', 'https://api.openai.com/v1']
+// The invoice list pages by an opaque `next_cursor`, sent back as `starting_after`; the cap bounds a cursor
+// that never runs out.
+const INVOICE_PAGE_SIZE = 10
+const MAX_INVOICE_PAGES = 50
 
 // ── types (the data dictionary) ───────────────────────────────────────────────────────
 
@@ -77,7 +80,7 @@ export type PlatformOrg = {
   personal?: boolean
 }
 
-// billing — invoices (GET /v1/dashboard/billing/invoices?system=api, one call per org)
+// billing — invoices (GET /v1/dashboard/billing/invoices?system=api&limit=…[&starting_after=…], per org)
 export type RawInvoice = {
   id?: string
   number?: string | null
@@ -85,14 +88,14 @@ export type RawInvoice = {
   amount_due?: number // CENTS
   tax?: number // CENTS
   created?: number // unix seconds (issue date)
-  period_start?: number // unix seconds (usage-period start — the correct bucket for arrears billing)
-  period_end?: number
-  status?: string
-  pdf_url?: string | null
-  hosted_invoice_url?: string | null
+  status?: string // document lifecycle ('finalized')
+  payment_status?: string // 'paid' | …
+  download_url?: string | null // API-relative PDF path carrying a short-lived download_token
 }
 export type RawInvoiceList = {
   data?: RawInvoice[]
+  has_more?: boolean
+  next_cursor?: string | null
 }
 // One org's invoice list bundled with its identity (assembled in collect()).
 export type RawOrgInvoices = {
@@ -101,25 +104,27 @@ export type RawOrgInvoices = {
   invoices: RawInvoice[]
 }
 
-// billing — spend breakdown (GET /v1/dashboard/billing/usage, current month)
-export type RawLineItem = {
-  name?: string
-  cost?: number // CENTS
-  project_id?: string
-  project_name?: string
-  organization_name?: string
+// billing — the costs report (GET /v1/dashboard/organization/costs, current month, 1-day buckets), one call
+// per grouping: `project_id` carries the per-project + daily figures, `line_item` the per-model split.
+export type RawCostResult = {
+  amount?: { value?: number | string; currency?: string } // value in DOLLARS
+  line_item?: string | null // e.g. 'gpt-5.5, input' — filled under group_by=line_item
+  project_id?: string | null
+  project_name?: string | null
+  organization_id?: string | null
 }
-export type RawDailyCost = {
-  timestamp?: number // unix seconds
-  line_items?: RawLineItem[]
+export type RawCostBucket = {
+  start_time_iso?: string // the bucket's UTC day, e.g. '2026-06-01T00:00:00'
+  results?: RawCostResult[]
 }
-export type RawUsage = {
-  daily_costs?: RawDailyCost[]
+export type RawCostPage = {
+  data?: RawCostBucket[]
 }
-// One org's usage bundle (assembled in collect()).
+// One org's costs under both groupings (assembled in collect()).
 export type RawOrgUsage = {
   org: PlatformOrg
-  usage: RawUsage
+  byProject: RawCostPage
+  byLineItem: RawCostPage
 }
 
 export type SpendLimits = {
@@ -151,13 +156,11 @@ export type PlatformInvoice = {
   number: string | null
   orgId: string
   orgName: string
-  date?: string // YYYY-MM-DD (usage-period start)
+  date?: string // YYYY-MM-DD (issue day)
   status: string
   amount: number // USD
   amountDue: number // USD
   tax: number // USD
-  hostedUrl: string | null
-  pdfUrl: string | null
 }
 export type OrgInvoiceSummary = {
   orgId: string
@@ -178,7 +181,7 @@ export type SpendReport = {
   daily: Array<{ date: string; value: number }>
 }
 
-// usage — the current-month $ breakdown, read from the SAME daily_costs the spend report reads but keeping the
+// usage — the current-month $ breakdown, read from the SAME costs report the spend report reads but keeping the
 // per-project and per-model dimensions the Summary/Overview roll away.
 export type UsageProjectRow = {
   orgName: string
@@ -224,23 +227,21 @@ export type ApiKeyInventory = {
   disabledKeys: number
 }
 
-// members — one org's user list (GET /v1/organization/users?limit=100&after=<cursor>)
-export type RawOrgUser = {
-  id?: string
-  name?: string | null
-  email?: string
+// members — one org's roster (GET /v1/organizations/<orgId>/users)
+export type RawOrgMember = {
   role?: string // 'owner' | 'reader'
+  is_service_account?: boolean
+  user?: { id?: string; name?: string | null; email?: string } | null
 }
 export type RawOrgUserList = {
-  data?: RawOrgUser[]
-  has_more?: boolean
+  members?: { data?: RawOrgMember[] }
 }
 
 // ── billing: invoice history ──────────────────────────────────────────────────────────
 // Pure transform — fixture-tested. Money is CENTS → USD; invoices merge across orgs, newest-first; per-org
-// summaries sort by descending total. Dates by the usage-PERIOD start, not `created`: OpenAI bills the API
-// in arrears, so an invoice created on the 1st covers the PREVIOUS month — dating by `created` would shift
-// every month's spend +1 in the monthly trend + the cross-service Overview. Falls back to `created`.
+// summaries sort by descending total. Each invoice is dated by its issue day (`created`); the Summary books it
+// into the month before, since the API is billed in arrears. The status shown is `payment_status` ('paid') —
+// `status` is only the document lifecycle ('finalized').
 
 export const buildOpenaiBilling = (
   perOrg: RawOrgInvoices[] | null | undefined,
@@ -261,13 +262,11 @@ export const buildOpenaiBilling = (
         number: raw.number ?? null,
         orgId: bundle.orgId,
         orgName: bundle.orgName,
-        date: epochSecDay(raw.period_start) ?? epochSecDay(raw.created),
-        status: raw.status ?? 'unknown',
+        date: epochSecDay(raw.created),
+        status: raw.payment_status ?? raw.status ?? 'unknown',
         amount,
         amountDue: centsToMajor(raw.amount_due),
-        tax: centsToMajor(raw.tax),
-        hostedUrl: raw.hosted_invoice_url ?? null,
-        pdfUrl: raw.pdf_url ?? null
+        tax: centsToMajor(raw.tax)
       })
       orgTotal += amount
       count += 1
@@ -287,7 +286,7 @@ export const buildOpenaiBilling = (
 }
 
 // ── billing: current-month spend (org → project → model) ───────────────────────────────
-// Pure transform — fixture-tested. line-item `cost` is in CENTS → USD. The grand total is the live
+// Pure transform — fixture-tested. The costs report is already in dollars. The grand total is the live
 // month-to-date figure; `currentMtd` is non-null only when the report covers the current calendar month
 // (a past-month view isn't MTD). This is how the cross-service Overview gets OpenAI's running spend —
 // the invoice list is arrears (no current-month row), so the live figure lives here.
@@ -299,6 +298,16 @@ const modelOf = (name: string): string => {
   return (comma === -1 ? name : name.slice(0, comma)).trim() || 'unknown'
 }
 
+// One org's cost results flattened to { date, cost, result }. A bucket's day is its UTC day as written, so a
+// UTC-midnight bucket never slides onto the previous reporting-zone day. Only rows attributed to the queried
+// org count — the report may carry rows for other orgs.
+const orgCosts = (org: PlatformOrg, page: RawCostPage) =>
+  (page.data ?? []).flatMap((bucket) =>
+    (bucket.results ?? [])
+      .filter((result) => !result.organization_id || result.organization_id === org.id)
+      .map((result) => ({ date: isoDay(bucket.start_time_iso), cost: Number(result.amount?.value) || 0, result }))
+  )
+
 export const buildOpenaiSpend = (
   perOrg: RawOrgUsage[] | null | undefined,
   capturedAt: string,
@@ -308,17 +317,11 @@ export const buildOpenaiSpend = (
   let grandTotal = 0
 
   for (const bundle of perOrg ?? []) {
-    for (const day of bundle.usage.daily_costs ?? []) {
-      const date = epochSecDay(day.timestamp)
+    for (const { date, cost } of orgCosts(bundle.org, bundle.byProject)) {
+      grandTotal += cost
 
-      for (const li of day.line_items ?? []) {
-        const cost = centsToMajor(li.cost)
-
-        grandTotal += cost
-
-        if (date) {
-          dailyMap.set(date, (dailyMap.get(date) ?? 0) + cost)
-        }
+      if (date) {
+        dailyMap.set(date, (dailyMap.get(date) ?? 0) + cost)
       }
     }
   }
@@ -375,24 +378,22 @@ export const buildOpenaiSummaryResult = (billingData: PlatformBilling, spend: Sp
     plan: billingData.limits.planTitle ?? undefined,
     // The monthly-spend chart + the cross-service Overview bucket by the period the spend was INCURRED, not the
     // issue date. OpenAI issues each dashboard invoice a day or two into a month, billing the PREVIOUS month in
-    // arrears (created == period_start == period_end, all the issue instant). Book it into the month before the
-    // issue month so June's bill (issued Jul 2) buckets under June, and the current month (no invoice yet) reads
-    // the live MTD headline instead of a phantom bar equal to last month's.
+    // arrears. Book it into the month before the issue month so June's bill (issued Jul 2) buckets under June,
+    // and the current month (no invoice yet) reads the live MTD headline instead of a phantom bar equal to last
+    // month's.
     invoices: billingData.invoices.map((i) => ({
       date: i.date ? monthMinus(i.date, 1) : undefined,
       amount: i.amount,
-      status: i.status,
-      hostedUrl: i.hostedUrl,
-      pdfUrl: i.pdfUrl
+      status: i.status
     })),
     stats
   })
 }
 
 // ── billing: the Billing detail tab (no Overview rollup; headline + chart live on Summary) ──────────────
-// The financial detail: the per-org billed breakdown and the downloadable invoice history. Invoices carry
-// their Stripe hosted/pdf receipt, so the list is a fileTable (a PDF per row). Each section is dropped when
-// it has no rows.
+// The financial detail: the per-org billed breakdown and the downloadable invoice history. An invoice's PDF
+// sits behind a signed download URL that expires within hours, so the list is a fileTable whose bytes come
+// from fetchFile, which lists the invoice again for a fresh URL. Each section is dropped when it has no rows.
 
 type OrgRow = {
   name: string
@@ -408,10 +409,11 @@ type InvoiceRow = {
   org: string
   amount: number
   status: string
-  hostedUrl: string | null
   name: string
   // Hidden — the invoice id (unique, always present via the org-scoped fallback) rides as the ledger key.
   id: string
+  // Hidden — the issuing org, which fetchFile lists the invoice back from.
+  orgId: string
 }
 
 export const buildOpenaiBillingTab = (billing: PlatformBilling): CapabilityResult => {
@@ -434,18 +436,18 @@ export const buildOpenaiBillingTab = (billing: PlatformBilling): CapabilityResul
       { key: 'org', label: 'Organization', role: 'label' },
       { key: 'amount', label: 'Amount', role: 'money' },
       { key: 'status', label: 'Status', role: 'status' },
-      { key: 'hostedUrl', label: 'Receipt', role: 'url' },
       { key: 'name', role: 'label', hidden: true },
-      { key: 'id', role: 'identifier', hidden: true }
+      { key: 'id', role: 'identifier', hidden: true },
+      { key: 'orgId', role: 'identifier', hidden: true }
     ],
     rows: billing.invoices.map((i) => ({
       date: i.date ?? null,
       org: i.orgName,
       amount: i.amount,
       status: i.status,
-      hostedUrl: i.hostedUrl ?? i.pdfUrl ?? null,
       name: `Invoice ${i.date ?? 'unknown'}`,
-      id: i.id
+      id: i.id,
+      orgId: i.orgId
     })),
     key: 'id'
   })
@@ -457,7 +459,7 @@ export const buildOpenaiBillingTab = (billing: PlatformBilling): CapabilityResul
         ? invoices.fileTable({
             title: 'Invoices',
             name: 'name',
-            source: { url: 'hostedUrl' },
+            source: { fetch: true },
             ext: 'pdf',
             category: 'Invoices'
           })
@@ -467,11 +469,12 @@ export const buildOpenaiBillingTab = (billing: PlatformBilling): CapabilityResul
 }
 
 // ── usage: the current-month $ breakdown (project × model) ───────────────────────────────
-// Pure transform — fixture-tested. Reads the SAME daily_costs the spend report reads (line-item `cost` in
-// CENTS → USD). A project keys on `<orgId>:<projectId>` so its month-to-date total is a stable, monthly-
-// resetting counter the ledger can trend per row. The daily series is long-format (one row per date ×
-// project) for a stacked chart, with projects past the top-N folded into one 'Other' band so the legend
-// stays legible — the by-project table itself stays uncapped, so no spend is hidden.
+// Pure transform — fixture-tested. Reads the SAME costs report the spend report reads: the by-project grouping
+// gives the total, the projects and the daily series; the by-line-item grouping gives the models. A project
+// keys on `<orgId>:<projectId>` so its month-to-date total is a stable, monthly-resetting counter the ledger
+// can trend per row. The daily series is long-format (one row per date × project) for a stacked chart, with
+// projects past the top-N folded into one 'Other' band so the legend stays legible — the by-project table
+// itself stays uncapped, so no spend is hidden.
 
 const TOP_PROJECTS_IN_CHART = 6
 
@@ -482,38 +485,36 @@ export const buildOpenaiUsage = (perOrg: RawOrgUsage[] | null | undefined): Usag
   let total = 0
 
   for (const bundle of perOrg ?? []) {
-    for (const day of bundle.usage.daily_costs ?? []) {
-      const date = epochSecDay(day.timestamp)
+    for (const { date, cost, result } of orgCosts(bundle.org, bundle.byProject)) {
+      if (cost <= 0) {
+        continue
+      }
 
-      for (const li of day.line_items ?? []) {
-        const cost = centsToMajor(li.cost)
+      total += cost
 
-        if (cost <= 0) {
-          continue
-        }
+      const projectKey = `${bundle.org.id}:${result.project_id ?? result.project_name ?? 'unknown'}`
+      const project = projects.get(projectKey) ?? {
+        orgName: bundle.org.title,
+        project: result.project_name ?? result.project_id ?? 'Unknown project',
+        spend: 0
+      }
 
-        total += cost
+      project.spend += cost
+      projects.set(projectKey, project)
 
-        const projectKey = `${bundle.org.id}:${li.project_id ?? li.project_name ?? 'unknown'}`
-        const project = projects.get(projectKey) ?? {
-          orgName: bundle.org.title,
-          project: li.project_name ?? li.project_id ?? 'Unknown project',
-          spend: 0
-        }
+      if (date) {
+        const perProject = dailyByProject.get(date) ?? new Map<string, number>()
 
-        project.spend += cost
-        projects.set(projectKey, project)
+        perProject.set(projectKey, (perProject.get(projectKey) ?? 0) + cost)
+        dailyByProject.set(date, perProject)
+      }
+    }
 
-        const model = modelOf(li.name ?? 'unknown')
+    for (const { cost, result } of orgCosts(bundle.org, bundle.byLineItem)) {
+      if (cost > 0) {
+        const model = modelOf(result.line_item ?? 'unknown')
 
         models.set(model, (models.get(model) ?? 0) + cost)
-
-        if (date) {
-          const perProject = dailyByProject.get(date) ?? new Map<string, number>()
-
-          perProject.set(projectKey, (perProject.get(projectKey) ?? 0) + cost)
-          dailyByProject.set(date, perProject)
-        }
       }
     }
   }
@@ -698,9 +699,9 @@ export const buildOpenaiKeysResult = (inventory: ApiKeyInventory): CapabilityRes
   return keys.result(input)
 }
 
-// ── auth: mint the `sess-` token from the captured auth0 access_token ───────────────────
-// POST /dashboard/onboarding/login with the access_token as a Bearer → a `sess-` token + the org list. The
-// token MUST be the one issued for platform.openai.com's own auth0 client (the audience the captured
+// ── auth: mint the `sess-` token from the captured OAuth access_token ───────────────────
+// POST /v1/dashboard/onboarding/login with the access_token as a Bearer → a `sess-` token + the org list. The
+// token MUST be the one issued for platform.openai.com's own OAuth client (the audience the captured
 // access_token carries); an access_token from a different client is rejected 403 unsupported_client. The
 // resulting `sess-` token is the Bearer for every dashboard call; the org list drives the per-org loop.
 // Both the token (`user.session.sensitive_id`) and the org list (`user.orgs.data`) hang off `user`.
@@ -740,7 +741,7 @@ const mintSession = async (ctx: AuthContext | CollectContext): Promise<MintedSes
   }
 
   const resp = await ctx.client.post<RawLoginResponse>(
-    `${API}/dashboard/onboarding/login`,
+    `${API}/v1/dashboard/onboarding/login`,
     { app: 'api' },
     { Authorization: `Bearer ${accessToken}`, Referer: REFERER }
   )
@@ -765,12 +766,73 @@ const resolveOpenaiAuth = async (ctx: AuthContext): Promise<AuthAttachment> => {
 
 // ── collect() bodies ─────────────────────────────────────────────────────────────────────
 // resolve() already attached the minted Bearer; collect() adds the per-org `openai-organization` header.
-// LIVE-VERIFY: the paths + the `openai-organization` switching are unconfirmed against a live session.
 
 const orgGet = <T>(ctx: CollectContext, orgId: string, path: string) =>
   ctx.client
     .request<T>({ url: `${API}${path}`, method: 'GET', headers: { 'openai-organization': orgId }, referer: REFERER })
     .then((r) => r.data)
+
+// One org's full invoice history, newest-first, walking the `next_cursor` pages. A page that brings no unseen
+// invoice ends the walk, so a cursor the server stops honouring can't loop to the cap.
+const fetchOrgInvoices = async (ctx: CollectContext, orgId: string): Promise<RawInvoice[]> => {
+  const invoices: RawInvoice[] = []
+  const seen = new Set<string>()
+  let cursor = ''
+
+  for (let page = 0; page < MAX_INVOICE_PAGES; page += 1) {
+    const after = cursor ? `&starting_after=${encodeURIComponent(cursor)}` : ''
+    const list = await orgGet<RawInvoiceList>(
+      ctx,
+      orgId,
+      `/v1/dashboard/billing/invoices?limit=${INVOICE_PAGE_SIZE}&system=api${after}`
+    )
+    const fresh = (list.data ?? []).filter((i) => !i.id || !seen.has(i.id))
+
+    for (const invoice of fresh) {
+      invoices.push(invoice)
+
+      if (invoice.id) {
+        seen.add(invoice.id)
+      }
+    }
+
+    if (!fresh.length || !list.has_more || !list.next_cursor) {
+      break
+    }
+
+    cursor = list.next_cursor
+  }
+
+  return invoices
+}
+
+// The bytes of one invoice row's PDF. Its `download_url` carries a token that expires within hours, so the
+// invoice is listed back for a fresh one rather than replaying a URL captured at refresh time.
+const fetchOpenaiInvoicePdf = async (ctx: CollectContext, row: Record<string, unknown>): Promise<Uint8Array> => {
+  const orgId = typeof row.orgId === 'string' ? row.orgId : ''
+  const invoiceId = typeof row.id === 'string' ? row.id : ''
+  const path = (await fetchOrgInvoices(ctx, orgId)).find((i) => i.id === invoiceId)?.download_url
+
+  if (!path) {
+    throw new Error(`OpenAI: no download link for invoice ${invoiceId}`)
+  }
+
+  const res = await ctx.client.request<ArrayBuffer>({
+    url: `${API}${path}`,
+    method: 'GET',
+    headers: { 'openai-organization': orgId, Accept: 'application/pdf,*/*' },
+    referer: REFERER,
+    responseType: 'arraybuffer'
+  })
+  const bytes = new Uint8Array(res.data)
+
+  // A non-PDF body is an error document (an expired or rejected token) — fail rather than save it as a bill.
+  if (!isPdfBytes(bytes)) {
+    throw new Error(`OpenAI: invoice ${invoiceId} download wasn't a PDF (${bytes.length}b)`)
+  }
+
+  return bytes
+}
 
 // Re-mint to get the org list (collect() can't see resolve()'s minted orgs). Personal orgs carry no
 // billable API spend, so only work orgs are walked.
@@ -803,27 +865,27 @@ const fetchOpenaiBilling = async (ctx: CollectContext): Promise<OpenaiBillingRaw
   const orgs = await workOrgs(ctx)
   const now = new Date()
   const month = currentMonthKey(now)
-  const startDate = `${month}-01`
-  // The window end in the reporting zone (not a raw UTC slice), so start_date/end_date stay in the same zone and
-  // the range doesn't spill an out-of-month partial day into the current-month total near the boundary.
-  const endDate = epochMsDay(now.getTime())
+  // The reporting-zone month as UTC-day bounds (the report buckets by UTC day): the 1st through today, with
+  // `end_time` exclusive — so the window never spills an out-of-month day into the current-month total.
+  const today = DateTime.fromJSDate(now, { zone: getReportingZone() })
+  const startTime = DateTime.utc(today.year, today.month, 1).toUnixInteger()
+  const endTime = DateTime.utc(today.year, today.month, today.day).plus({ days: 1 }).toUnixInteger()
+  const costs = (groupBy: 'project_id' | 'line_item') =>
+    `/v1/dashboard/organization/costs?bucket_width=1d&start_time=${startTime}&end_time=${endTime}&group_by=${groupBy}&limit=31`
 
   let limits: SpendLimits = { softLimitUsd: null, hardLimitUsd: null, planTitle: null }
   const perOrgInvoices: RawOrgInvoices[] = []
   const perOrgUsage: RawOrgUsage[] = []
 
   for (const org of orgs) {
-    const [invoices, usage] = await Promise.all([
-      orgGet<RawInvoiceList>(ctx, org.id, `/v1/dashboard/billing/invoices?system=api`).catch(() => null),
-      orgGet<RawUsage>(
-        ctx,
-        org.id,
-        `/v1/dashboard/billing/usage?end_date=${endDate}&exclude_project_costs=false&new_endpoint=false&start_date=${startDate}`
-      ).catch(() => null)
+    const [invoices, byProject, byLineItem] = await Promise.all([
+      fetchOrgInvoices(ctx, org.id).catch(() => []),
+      orgGet<RawCostPage>(ctx, org.id, costs('project_id')).catch(() => null),
+      orgGet<RawCostPage>(ctx, org.id, costs('line_item')).catch(() => null)
     ])
 
-    perOrgInvoices.push({ orgId: org.id, orgName: org.title, invoices: invoices?.data ?? [] })
-    perOrgUsage.push({ org, usage: usage ?? {} })
+    perOrgInvoices.push({ orgId: org.id, orgName: org.title, invoices })
+    perOrgUsage.push({ org, byProject: byProject ?? {}, byLineItem: byLineItem ?? {} })
 
     // Limits are org-scoped; surface the first org's.
     if (limits.hardLimitUsd === null) {
@@ -890,17 +952,18 @@ export const buildOpenaiKeysTab = (raw: OpenaiKeysRaw): CapabilityResult =>
   buildOpenaiKeysResult(buildOpenaiKeys(raw.orgKeyLists, raw.userKeys))
 
 // ── members: the org roster across the user's work orgs ─────────────────────────────────
-// Pure transform — fixture-tested. Merge each org's user list into one roster, deduped by id (a person can
-// belong to several orgs; first occurrence wins). Role is the org role ('owner' | 'reader').
+// Pure transform — fixture-tested. Merge each org's member list into one roster, deduped by id (a person can
+// belong to several orgs; first occurrence wins). Role is the org role ('owner' | 'reader'). The roster is
+// people: service accounts (they hold API keys, not seats) and pending invites are left out.
 export const buildOpenaiMembers = (lists: RawOrgUserList[] | null | undefined): MembersInput => {
   const byId = new Map<string, MemberInput>()
 
   for (const list of lists ?? []) {
-    for (const u of list.data ?? []) {
-      const id = u.id ?? u.email
+    for (const { role, user, is_service_account } of list.members?.data ?? []) {
+      const id = user?.id ?? user?.email
 
-      if (id && !byId.has(id)) {
-        byId.set(id, { id, name: u.name ?? undefined, email: u.email, role: u.role ?? undefined })
+      if (id && !is_service_account && !byId.has(id)) {
+        byId.set(id, { id, name: user?.name ?? undefined, email: user?.email, role: role ?? undefined })
       }
     }
   }
@@ -908,44 +971,16 @@ export const buildOpenaiMembers = (lists: RawOrgUserList[] | null | undefined): 
   return { members: [...byId.values()] }
 }
 
-// One org's full roster, walking the `after` cursor. LIVE-VERIFY: the org-users path + pagination cursor
-// field are unconfirmed against a live session (the minted `sess-` Bearer + per-org header are reused).
-const fetchOrgUsers = async (ctx: CollectContext, orgId: string): Promise<RawOrgUserList> => {
-  const data: RawOrgUser[] = []
-  let after = ''
-
-  for (let i = 0; i < 10; i += 1) {
-    const page = await orgGet<RawOrgUserList>(
-      ctx,
-      orgId,
-      `/v1/organization/users?limit=100${after ? `&after=${after}` : ''}`
-    ).catch(() => null)
-    const rows = page?.data ?? []
-
-    data.push(...rows)
-
-    if (!page?.has_more || !rows.length) {
-      break
-    }
-
-    after = rows[rows.length - 1]?.id ?? ''
-
-    if (!after) {
-      break
-    }
-  }
-
-  return { data }
-}
-
-// The raw members bundle: each work org's full user list.
+// The raw members bundle: each work org's roster.
 export type OpenaiMembersRaw = {
   lists: RawOrgUserList[]
 }
 
 const fetchOpenaiMembers = async (ctx: CollectContext): Promise<OpenaiMembersRaw> => {
   const orgs = await workOrgs(ctx)
-  const lists = await Promise.all(orgs.map((o) => fetchOrgUsers(ctx, o.id)))
+  const lists = await Promise.all(
+    orgs.map((o) => orgGet<RawOrgUserList>(ctx, o.id, `/v1/organizations/${o.id}/users`).catch(() => ({})))
+  )
 
   return { lists }
 }
@@ -973,11 +1008,9 @@ export const openaiPlugin = definePlugin({
     loginUrl: 'https://platform.openai.com/settings/organization/billing/overview',
     dashboardMarkers: ['/home', '/usage', '/api-keys', '/settings/organization'],
     cookieDomains: ['openai.com'],
-    // The credential is NOT a cookie — it's the auth0 access_token in localStorage (the cookie only carries
-    // cf_clearance). The key embeds a dynamic auth0 clientId, so match by substrings + read body.access_token.
-    localStorageTokens: [
-      { keyIncludes: ACCESS_TOKEN_KEY_INCLUDES, jsonPath: 'body.access_token', storeAs: 'accessToken' }
-    ]
+    // The credential is NOT a cookie — it's the OAuth access_token in the SPA's localStorage token set (the
+    // cookie only carries cf_clearance).
+    localStorageTokens: [{ key: 'oai-auth:onboard', jsonPath: 'accessToken', storeAs: 'accessToken' }]
   },
   // minted-jwt: the durable cookie/access_token is exchanged for a short-lived `sess-` token per fetch run.
   auth: { kind: 'minted-jwt', resolve: resolveOpenaiAuth },
@@ -999,7 +1032,8 @@ export const openaiPlugin = definePlugin({
       label: 'Billing',
       fetch: fetchOpenaiBilling,
       build: buildOpenaiBillingResult,
-      sample: sampleOpenaiBilling
+      sample: sampleOpenaiBilling,
+      fetchFile: fetchOpenaiInvoicePdf
     }),
     defineCapability({
       id: 'usage',
