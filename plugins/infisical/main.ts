@@ -8,14 +8,15 @@ import {
   type ConfigOf
 } from '@butinapp/sdk'
 import { addSections, capabilityResult, record, table, type CapabilityResult } from '@butinapp/sdk/data'
+import { DateTime } from '@butinapp/sdk/libs'
 import { billing, members, usage, type BillingInvoiceInput, type MembersInput } from '@butinapp/sdk/presets'
-import { byDayDesc, centsToMajor, epochSecDay, fullName, round2, startCase } from '@butinapp/sdk/util'
+import { byDayDesc, fullName, startCase } from '@butinapp/sdk/util'
 
 import { sampleInfisicalBilling, sampleInfisicalMembers, sampleInfisicalUsage } from './sample.js'
 
 // Infisical (app.infisical.com secret manager) — read-only billing + usage off the dashboard's own REST
-// API. The billing routes `/organizations/<org>/{invoices,plan/billing,billing-details}` are gated to a
-// user JWT (a machine-identity access token 403s even for an org admin), so this replays the dashboard
+// API. The org billing routes (`/organizations/<org>/billing/v2/…`) are gated to a user JWT (a
+// machine-identity access token 403s even for an org admin), so this replays the dashboard
 // session: the durable credential is the `jid` refresh cookie (HttpOnly, Path=/api, 90-day, org-scoped).
 // Per fetch it's exchanged at POST /api/v1/auth/token for a ~10-day Bearer and a freshly rotated `jid`,
 // then the rotated cookie is written back — Infisical rotates the refresh cookie on every mint, so skipping
@@ -25,80 +26,70 @@ const BASE_URL = 'https://app.infisical.com'
 
 // ── types: Raw* wire shapes + normalized domain types (the data dictionary) ────────────
 
+// billing — the org's billing overview (GET /api/v1/organizations/<org>/billing/v2/overview): the invoice
+// history, the card + contact on file, the recurring charge, and one entitlement per product. Money is in
+// DOLLARS; dates are display strings ('March 1, 2026').
 type RawInvoice = {
   id?: string
-  _id?: string
-  created?: number // unix seconds
-  paid?: boolean
   number?: string
-  invoice_pdf?: string // Stripe-hosted PDF
-  total?: number // grand total, CENTS
+  date?: string // 'March 1, 2026'
+  amount?: number // dollars
+  paid?: boolean
+  pdfUrl?: string | null // Stripe-hosted PDF
 }
 
-type RawPlanBilling = {
-  currentPeriodStart?: number // unix seconds
-  currentPeriodEnd?: number // unix seconds
-  interval?: string
-  amount?: number // per-seat unit price, CENTS
-  quantity?: number // billed seats (users + identities)
-  users?: number
-  identities?: number
+// One billed dimension of a product — `identities` is the seat count (users + machine identities).
+type RawDimension = {
+  key?: string
+  used?: number
+  onDemandRate?: number // per-unit price, dollars
 }
 
-type RawPlanWrapper = {
-  plan?: { slug?: string; status?: string }
+type RawEntitlement = {
+  entitled?: boolean
+  renewsOn?: string | null // 'April 1, 2026'
+  dimensions?: RawDimension[]
 }
 
-type RawBillingDetails = {
-  email?: string
-  name?: string
+export type RawBillingOverview = {
+  overview?: {
+    subState?: string // 'active'
+    planName?: string // e.g. 'Team_pro'
+    billing?: { monthlyRecurring?: number } // dollars
+    payment?: { brand?: string; last4?: string; expMonth?: number; expYear?: number } | null
+    billingDetails?: { name?: string; email?: string } | null
+    invoices?: RawInvoice[]
+    entitlements?: Record<string, RawEntitlement>
+  }
 }
 
-type RawPaymentMethod = {
-  brand?: string
-  funding?: string
-  exp_month?: number
-  exp_year?: number
-  last4?: string
+// The billed-identity split (GET …/billing/v2/breakdowns/identities?scope=organization): `total` seats are
+// `userCount` users + `scopedCount` machine identities.
+export type RawIdentityBreakdown = {
+  breakdown?: { total?: number; userCount?: number; scopedCount?: number }
 }
 
 export type InfisicalBillingInput = {
-  invoices: RawInvoice[]
-  planBilling?: RawPlanBilling
-  plan?: RawPlanWrapper
-  billingDetails?: RawBillingDetails
-  paymentMethods?: RawPaymentMethod[]
+  overview?: RawBillingOverview
+  identities?: RawIdentityBreakdown
 }
 
 type RawUsagePlan = {
   plan?: {
-    slug?: string
-    status?: string
-    membersUsed?: number
-    identitiesUsed?: number
     workspacesUsed?: number
+    workspaceLimit?: number | null
     memberLimit?: number | null
-    auditLogsRetentionDays?: number
+    identityLimit?: number | null
   }
 }
 
 // product-stats: each product group is a record of `<thing>Count` numbers.
 type RawProductStats = Record<string, Record<string, number> | undefined>
 
-type RawPlanTableRow = {
-  name?: string
-  allowed?: boolean
-  used?: string // display string, e.g. "29" or "-"
-}
-
-type RawPlanTable = {
-  rows?: RawPlanTableRow[]
-}
-
 export type InfisicalUsageInput = {
   plan?: RawUsagePlan
+  identities?: RawIdentityBreakdown
   productStats?: RawProductStats
-  planTable?: RawPlanTable
 }
 
 // ── auth: rotating-refresh over the `jid` refresh cookie ────────────────────────────────
@@ -199,16 +190,14 @@ const orgIdOf = (ctx: CollectContext<InfisicalConfig>): string => {
 // ── billing: Stripe-backed invoice history + current subscription + contact + card ──────
 
 export type InfisicalSubscription = {
-  planSlug: string
+  plan: string
   status: string
-  interval: string
-  unitAmount: number // per-seat, dollars
-  quantity: number
+  unitAmount: number // per seat, dollars
+  quantity: number // billed seats
   users: number
-  identities: number
-  monthlySubtotal: number // unitAmount * quantity, dollars
-  currentPeriodStart?: string
-  currentPeriodEnd?: string
+  identities: number // machine identities
+  monthlySubtotal: number // the recurring monthly charge, dollars
+  renewsOn?: string
 }
 
 export type InfisicalInvoice = BillingInvoiceInput & {
@@ -220,65 +209,65 @@ export type InfisicalBillingReport = {
   subscription: InfisicalSubscription
   invoices: InfisicalInvoice[]
   contact: { name: string; email: string }
-  paymentMethod: { brand: string; funding: string; last4: string; expMonth: number; expYear: number } | null
+  paymentMethod: { brand: string; last4: string; expMonth: number; expYear: number } | null
   currentMtd: number // invoice spend dated to the current calendar month, dollars
 }
 
-// Cents → USD dollars on both money endpoints; unix-seconds dates → day keys; invoices newest-first. The
-// card list repeats the same card, so it's deduped to the first.
+// A display date ('March 1, 2026') → its 'YYYY-MM-DD' day as written. Unparseable/missing → undefined.
+const dayOfDisplayDate = (value?: string | null): string | undefined => {
+  const d = DateTime.fromFormat(value ?? '', 'LLLL d, yyyy', { locale: 'en-US', zone: 'utc' })
+
+  return d.isValid ? (d.toISODate() ?? undefined) : undefined
+}
+
+// Dollars throughout; display dates → day keys; invoices newest-first (the wire doesn't order them). Seats and
+// the per-seat price come off the `identities` dimension of the org's entitled products, the users / machine
+// identities split off the breakdown.
 export const buildInfisicalBilling = (input: InfisicalBillingInput): InfisicalBillingReport => {
-  const pb = input.planBilling
-  const unitAmount = centsToMajor(pb?.amount)
-  const quantity = pb?.quantity ?? 0
+  const o = input.overview?.overview
+  const entitled = Object.values(o?.entitlements ?? {}).filter((e) => e.entitled)
+  const seats = entitled.flatMap((e) => e.dimensions ?? []).find((d) => d.key === 'identities')
+  const split = input.identities?.breakdown
 
   const subscription: InfisicalSubscription = {
-    planSlug: input.plan?.plan?.slug ?? 'unknown',
-    status: input.plan?.plan?.status ?? 'unknown',
-    interval: pb?.interval ?? 'month',
-    unitAmount,
-    quantity,
-    users: pb?.users ?? 0,
-    identities: pb?.identities ?? 0,
-    monthlySubtotal: round2(unitAmount * quantity),
-    currentPeriodStart: epochSecDay(pb?.currentPeriodStart),
-    currentPeriodEnd: epochSecDay(pb?.currentPeriodEnd)
+    plan: o?.planName ? startCase(o.planName) : 'unknown',
+    status: o?.subState ?? 'unknown',
+    unitAmount: seats?.onDemandRate ?? 0,
+    quantity: seats?.used ?? 0,
+    users: split?.userCount ?? 0,
+    identities: split?.scopedCount ?? 0,
+    monthlySubtotal: o?.billing?.monthlyRecurring ?? 0,
+    renewsOn: dayOfDisplayDate(entitled[0]?.renewsOn)
   }
 
-  const invoices = (input.invoices ?? [])
-    .map((inv): InfisicalInvoice => {
-      const paid = inv.paid ?? false
-
-      return {
-        id: inv.id ?? inv._id ?? 'unknown',
-        number: inv.number ?? '—',
-        date: epochSecDay(inv.created),
-        status: paid ? 'paid' : 'open',
-        amount: centsToMajor(inv.total),
-        pdfUrl: inv.invoice_pdf ?? null,
-        hostedUrl: inv.invoice_pdf ?? null
-      }
-    })
+  const invoices = (o?.invoices ?? [])
+    .map((inv): InfisicalInvoice => ({
+      id: inv.id ?? 'unknown',
+      number: inv.number ?? '—',
+      date: dayOfDisplayDate(inv.date),
+      status: inv.paid ? 'paid' : 'open',
+      amount: inv.amount ?? 0,
+      pdfUrl: inv.pdfUrl ?? null,
+      hostedUrl: inv.pdfUrl ?? null
+    }))
     .sort(byDayDesc)
 
-  const currentMtd = billing.invoicedMtd(invoices)
-
-  const card = (input.paymentMethods ?? [])[0]
+  const card = o?.payment
   const paymentMethod = card
     ? {
         brand: card.brand ?? 'card',
-        funding: card.funding ?? '',
         last4: card.last4 ?? '••••',
-        expMonth: card.exp_month ?? 0,
-        expYear: card.exp_year ?? 0
+        expMonth: card.expMonth ?? 0,
+        expYear: card.expYear ?? 0
       }
     : null
 
   return {
     subscription,
     invoices,
-    contact: { name: input.billingDetails?.name ?? 'unknown', email: input.billingDetails?.email ?? 'unknown' },
+    contact: { name: o?.billingDetails?.name ?? 'unknown', email: o?.billingDetails?.email ?? 'unknown' },
     paymentMethod,
-    currentMtd
+    currentMtd: billing.invoicedMtd(invoices)
   }
 }
 
@@ -289,11 +278,11 @@ export const buildInfisicalSummary = (input: InfisicalBillingInput): CapabilityR
 
   return billing.summary({
     currentMtd,
-    // The recurring per-seat subtotal is the plan's monthly floor → baseFee. currentMtd is invoiced spend this
-    // month (basis 'invoiced'), so there's no meaningful metered overage to split out.
+    // The recurring monthly charge is the plan's floor → baseFee. currentMtd is invoiced spend this month
+    // (basis 'invoiced'), so there's no meaningful metered overage to split out.
     baseFee: subscription.monthlySubtotal,
     mtdBasis: 'invoiced',
-    plan: subscription.planSlug,
+    plan: subscription.plan,
     invoices,
     stats: [{ key: 'seats', label: 'Seats', role: 'count', value: subscription.quantity }]
   })
@@ -303,15 +292,14 @@ export const buildInfisicalSummary = (input: InfisicalBillingInput): CapabilityR
 // billing contact + the card on file. The headline + monthly chart live on Summary.
 
 type InfisicalSubscriptionRow = {
-  planSlug: string
+  plan: string
   status: string
   unitAmount: number
   quantity: number
   users: number
   identities: number
   monthlySubtotal: number
-  currentPeriodStart: string | null
-  currentPeriodEnd: string | null
+  renewsOn: string | null
 }
 
 type InfisicalContactRow = {
@@ -322,7 +310,6 @@ type InfisicalContactRow = {
 type InfisicalPaymentMethodRow = {
   brand: string | null
   last4: string | null
-  funding: string | null
   expiry: string | null
 }
 
@@ -342,27 +329,16 @@ export const buildInfisicalBillingResult = (input: InfisicalBillingInput): Capab
   const subscriptionView = record<InfisicalSubscriptionRow>({
     id: 'subscription',
     fields: [
-      { key: 'planSlug', label: 'Plan', role: 'label' },
+      { key: 'plan', label: 'Plan', role: 'label' },
       { key: 'status', label: 'Status', role: 'status' },
       { key: 'unitAmount', label: 'Per seat', role: 'money' },
       { key: 'quantity', label: 'Seats', role: 'count' },
       { key: 'users', label: 'Users', role: 'count' },
       { key: 'identities', label: 'Machine identities', role: 'count' },
-      { key: 'monthlySubtotal', label: 'Subtotal', role: 'money' },
-      { key: 'currentPeriodStart', label: 'Period start', role: 'timestamp' },
-      { key: 'currentPeriodEnd', label: 'Period end', role: 'timestamp' }
+      { key: 'monthlySubtotal', label: 'Monthly', role: 'money' },
+      { key: 'renewsOn', label: 'Renews', role: 'timestamp' }
     ],
-    value: {
-      planSlug: subscription.planSlug,
-      status: subscription.status,
-      unitAmount: subscription.unitAmount,
-      quantity: subscription.quantity,
-      users: subscription.users,
-      identities: subscription.identities,
-      monthlySubtotal: subscription.monthlySubtotal,
-      currentPeriodStart: subscription.currentPeriodStart ?? null,
-      currentPeriodEnd: subscription.currentPeriodEnd ?? null
-    }
+    value: { ...subscription, renewsOn: subscription.renewsOn ?? null }
   })
 
   const contactView = record<InfisicalContactRow>({
@@ -380,13 +356,11 @@ export const buildInfisicalBillingResult = (input: InfisicalBillingInput): Capab
         fields: [
           { key: 'brand', label: 'Card', role: 'label' },
           { key: 'last4', label: 'Last 4', role: 'label' },
-          { key: 'funding', label: 'Type', role: 'label' },
           { key: 'expiry', label: 'Expires', role: 'label' }
         ],
         value: {
           brand: paymentMethod.brand,
           last4: paymentMethod.last4,
-          funding: paymentMethod.funding || null,
           expiry: paymentMethod.expMonth ? `${paymentMethod.expMonth}/${paymentMethod.expYear}` : null
         }
       })
@@ -432,30 +406,27 @@ export const buildInfisicalBillingResult = (input: InfisicalBillingInput): Capab
   })
 }
 
-// Summary + Billing both read the same core routes (invoices + plan/billing + plan) plus the peripheral
-// contact/card. Both collects call loadInfisicalBilling; the core query cache dedupes the underlying reads
-// (keyed by org id via the call site). The peripheral calls degrade independently: a single 403 there must
-// not blank the tab.
-const loadInfisicalBilling = async (
-  ctx: CollectContext<InfisicalConfig>,
-  org: string
-): Promise<InfisicalBillingInput> => {
-  const api = `${BASE_URL}/api/v1/organizations/${org}`
-  const [invoices, planBilling, plan, billingDetails, paymentMethods] = await Promise.all([
-    ctx.client.get<RawInvoice[]>(`${api}/invoices`).catch(() => []),
-    ctx.client.get<RawPlanBilling>(`${api}/plan/billing`).catch(() => undefined),
-    ctx.client.get<RawPlanWrapper>(`${api}/plan`).catch(() => undefined),
-    ctx.client.get<RawBillingDetails>(`${api}/billing-details`).catch(() => undefined),
-    ctx.client.get<RawPaymentMethod[]>(`${api}/billing-details/payment-methods`).catch(() => undefined)
+// The users / machine-identities split, shared by Billing and Usage (the core query cache dedupes it). A
+// detail on both tabs, so a failure degrades to absent counts.
+const fetchIdentityBreakdown = (ctx: CollectContext<InfisicalConfig>): Promise<RawIdentityBreakdown | undefined> =>
+  ctx.client
+    .get<RawIdentityBreakdown>(
+      `${BASE_URL}/api/v1/organizations/${orgIdOf(ctx)}/billing/v2/breakdowns/identities?scope=organization`
+    )
+    .catch(() => undefined)
+
+// Summary + Billing both read the billing overview (the core query cache dedupes it). The overview is the
+// whole substance of both tabs, so its failure surfaces as an error rather than an empty tab.
+const fetchInfisicalBilling = async (ctx: CollectContext<InfisicalConfig>): Promise<InfisicalBillingInput> => {
+  const [overview, identities] = await Promise.all([
+    ctx.client.get<RawBillingOverview>(`${BASE_URL}/api/v1/organizations/${orgIdOf(ctx)}/billing/v2/overview`),
+    fetchIdentityBreakdown(ctx)
   ])
 
-  return { invoices: invoices ?? [], planBilling, plan, billingDetails, paymentMethods }
+  return { overview, identities }
 }
 
-const fetchInfisicalBilling = (ctx: CollectContext<InfisicalConfig>): Promise<InfisicalBillingInput> =>
-  loadInfisicalBilling(ctx, orgIdOf(ctx))
-
-// ── usage: seat consumption + per-product resource counts + the plan feature matrix ────
+// ── usage: seat consumption against the plan's limits + per-product resource counts ────
 
 // product-stats group key → display name; everything else is camelCase-humanized.
 const PRODUCT_LABELS: Record<string, string> = {
@@ -469,8 +440,8 @@ const PRODUCT_LABELS: Record<string, string> = {
 // `<thing>Count` → 'Thing' (drop the Count suffix, then title-case the camelCase head).
 export const humanizeMetric = (field: string): string => startCase(field.replace(/Count$/, ''))
 
-// Seats render as the usage metrics (members / identities / projects), per-product counts join into a
-// resource table, and the plan feature/limit matrix into its own table.
+// Seats (members / machine identities, off the billed-identity split) and projects render as the usage
+// metrics against the plan's limits; per-product counts join into a resource table.
 
 type InfisicalProductRow = {
   product: string
@@ -478,20 +449,20 @@ type InfisicalProductRow = {
   count: number
 }
 
-type InfisicalFeatureRow = {
-  name: string
-  allowed: string
-  used: string
-}
-
 export const buildInfisicalUsage = (input: InfisicalUsageInput): CapabilityResult => {
   const plan = input.plan?.plan
+  const split = input.identities?.breakdown
 
   const result = usage.result({
     metrics: [
-      { label: 'Members', value: plan?.membersUsed ?? 0, unit: 'seats', limit: plan?.memberLimit ?? null },
-      { label: 'Machine identities', value: plan?.identitiesUsed ?? 0, unit: 'seats' },
-      { label: 'Projects', value: plan?.workspacesUsed ?? 0, unit: 'projects' }
+      { label: 'Members', value: split?.userCount ?? 0, unit: 'seats', limit: plan?.memberLimit ?? null },
+      {
+        label: 'Machine identities',
+        value: split?.scopedCount ?? 0,
+        unit: 'seats',
+        limit: plan?.identityLimit ?? null
+      },
+      { label: 'Projects', value: plan?.workspacesUsed ?? 0, unit: 'projects', limit: plan?.workspaceLimit ?? null }
     ]
   })
 
@@ -523,40 +494,19 @@ export const buildInfisicalUsage = (input: InfisicalUsageInput): CapabilityResul
       }).table({ title: 'Resources' })
     : null
 
-  const featureRows: InfisicalFeatureRow[] = (input.planTable?.rows ?? []).map((row) => ({
-    name: row.name ?? 'unknown',
-    allowed: row.allowed ? 'Yes' : 'No',
-    used: row.used && row.used !== '-' ? row.used : '—'
-  }))
-
-  const features = featureRows.length
-    ? table<InfisicalFeatureRow>({
-        id: 'features',
-        columns: [
-          { key: 'name', label: 'Feature', role: 'label' },
-          { key: 'allowed', label: 'Allowed', role: 'label' },
-          { key: 'used', label: 'Used', role: 'label' }
-        ],
-        rows: featureRows,
-        // The feature name is unique in the plan matrix → the ledger key.
-        key: 'name'
-      }).table({ title: 'Plan limits' })
-    : null
-
-  return addSections(result, products, features)
+  return addSections(result, products)
 }
 
 const fetchInfisicalUsage = async (ctx: CollectContext<InfisicalConfig>): Promise<InfisicalUsageInput> => {
-  const org = orgIdOf(ctx)
   const api = `${BASE_URL}/api/v1`
-  const [plan, productStats, planTable] = await Promise.all([
-    ctx.client.get<RawUsagePlan>(`${api}/organizations/${org}/plan`).catch(() => undefined),
+  const [plan, identities, productStats] = await Promise.all([
+    ctx.client.get<RawUsagePlan>(`${api}/organizations/${orgIdOf(ctx)}/plan`).catch(() => undefined),
+    fetchIdentityBreakdown(ctx),
     // product-stats has no org in the path — it reads the token context.
-    ctx.client.get<RawProductStats>(`${api}/organization/product-stats`).catch(() => undefined),
-    ctx.client.get<RawPlanTable>(`${api}/organizations/${org}/plan/table`).catch(() => undefined)
+    ctx.client.get<RawProductStats>(`${api}/organization/product-stats`).catch(() => undefined)
   ])
 
-  return { plan, productStats, planTable }
+  return { plan, identities, productStats }
 }
 
 // ── members: org roster off the same user-JWT org route family ──────────────────────────
