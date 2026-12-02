@@ -1,3 +1,4 @@
+import { DateTime } from '@butinapp/sdk/libs'
 import { members } from '@butinapp/sdk/presets'
 import { resultValidator, validateSamples } from '@butinapp/sdk/testing'
 import { currentMonthKey } from '@butinapp/sdk/util'
@@ -25,52 +26,48 @@ test('every capability declares a sample that is contract-valid', () => {
 
 // All fixtures below are SYNTHETIC — invented org ids, amounts, and Stripe-shaped ids (no real account
 // data). Dates that must be "this month" are derived from the structure, not hard-coded.
-const ym = currentMonthKey()
-const thisMonthUnix = Math.floor(Date.parse(`${ym}-15T12:00:00Z`) / 1000)
+const thisMonth15 = DateTime.fromISO(`${currentMonthKey()}-15`).toFormat('LLLL d, yyyy', { locale: 'en-US' })
 
 const billingFixture: InfisicalBillingInput = {
-  invoices: [
-    // CENTS. Out of order on purpose — build*() sorts newest-first.
-    {
-      id: 'in_aaa',
-      created: Math.floor(Date.parse('2026-01-10T00:00:00Z') / 1000),
-      paid: true,
-      number: 'A-1',
-      total: 1200,
-      invoice_pdf: 'https://files.example.test/in_aaa.pdf'
-    },
-    {
-      id: 'in_ccc',
-      created: thisMonthUnix,
-      paid: true,
-      number: 'A-3',
-      total: 2500,
-      invoice_pdf: 'https://files.example.test/in_ccc.pdf'
-    },
-    {
-      _id: 'in_bbb',
-      created: Math.floor(Date.parse('2026-02-10T00:00:00Z') / 1000),
-      paid: false,
-      number: 'A-2',
-      total: 1200
+  overview: {
+    overview: {
+      subState: 'active',
+      planName: 'Team_pro',
+      billing: { monthlyRecurring: 30 },
+      payment: { brand: 'visa', last4: '1111', expMonth: 8, expYear: 2099 },
+      billingDetails: { name: 'Sample Org', email: 'billing@example.com' },
+      // DOLLARS + display dates. Out of order on purpose — build*() sorts newest-first.
+      invoices: [
+        {
+          id: 'in_aaa',
+          number: 'A-1',
+          date: 'January 10, 2026',
+          amount: 12,
+          paid: true,
+          pdfUrl: 'https://example.com/in_aaa.pdf'
+        },
+        {
+          id: 'in_ccc',
+          number: 'A-3',
+          date: thisMonth15,
+          amount: 25,
+          paid: true,
+          pdfUrl: 'https://example.com/in_ccc.pdf'
+        },
+        { id: 'in_bbb', number: 'A-2', date: 'February 9, 2026', amount: 12, paid: false, pdfUrl: null }
+      ],
+      entitlements: {
+        // A product the org is not on carries no seats.
+        other_product: { entitled: false, dimensions: [{ key: 'identities', used: 99, onDemandRate: 1 }] },
+        secret_management: {
+          entitled: true,
+          renewsOn: 'July 1, 2026',
+          dimensions: [{ key: 'identities', used: 3, onDemandRate: 10 }]
+        }
+      }
     }
-  ],
-  planBilling: {
-    currentPeriodStart: Math.floor(Date.parse('2026-06-01T00:00:00Z') / 1000),
-    currentPeriodEnd: Math.floor(Date.parse('2026-07-01T00:00:00Z') / 1000),
-    interval: 'month',
-    amount: 1800, // $18.00/seat in CENTS
-    quantity: 3,
-    users: 2,
-    identities: 1
   },
-  plan: { plan: { slug: 'pro', status: 'active' } },
-  billingDetails: { name: 'Sample Org', email: 'billing@example.test' },
-  // The card list repeats the same card — build*() dedupes to the first.
-  paymentMethods: [
-    { brand: 'visa', funding: 'credit', exp_month: 8, exp_year: 2030, last4: '4242' },
-    { brand: 'visa', funding: 'credit', exp_month: 8, exp_year: 2030, last4: '4242' }
-  ]
+  identities: { breakdown: { total: 3, userCount: 2, scopedCount: 1 } }
 }
 
 // --- auth helpers (rotating-refresh cookie write-back) ---
@@ -89,47 +86,53 @@ test('jidFromSetCookie pulls the rotated jid from a string or an array of Set-Co
 
 // --- billing normalization ---
 
-test('billing converts CENTS to USD dollars, sorts invoices newest-first, dedupes the card', () => {
+test('billing parses display dates, sorts invoices newest-first, and reads seats off the entitled product', () => {
   const r = buildInfisicalBilling(billingFixture)
 
   expect(r.invoices.map((i) => i.number)).toEqual(['A-3', 'A-2', 'A-1'])
-  expect(r.invoices[0]).toMatchObject({ amount: 25, status: 'paid', pdfUrl: 'https://files.example.test/in_ccc.pdf' })
-  expect(r.invoices[1]).toMatchObject({ amount: 12, status: 'open' }) // not paid → open
-  expect(r.invoices[2].id).toBe('in_aaa')
-  // _id fallback when id is absent
-  expect(r.invoices[1].id).toBe('in_bbb')
+  expect(r.invoices[0]).toMatchObject({ amount: 25, status: 'paid', pdfUrl: 'https://example.com/in_ccc.pdf' })
+  expect(r.invoices[1]).toMatchObject({ id: 'in_bbb', date: '2026-02-09', amount: 12, status: 'open' }) // unpaid → open
+  expect(r.invoices[2]).toMatchObject({ id: 'in_aaa', date: '2026-01-10' })
 
-  expect(r.subscription).toMatchObject({
-    planSlug: 'pro',
+  expect(r.subscription).toEqual({
+    plan: 'Team Pro',
     status: 'active',
-    unitAmount: 18,
+    unitAmount: 10,
     quantity: 3,
     users: 2,
-    identities: 1
+    identities: 1,
+    monthlySubtotal: 30,
+    renewsOn: '2026-07-01'
   })
-  expect(r.subscription.monthlySubtotal).toBe(54) // 18 * 3
-  expect(r.subscription.currentPeriodStart).toBe('2026-06-01')
 
-  expect(r.paymentMethod).toMatchObject({ brand: 'visa', last4: '4242', expMonth: 8, expYear: 2030 })
-  expect(r.contact).toEqual({ name: 'Sample Org', email: 'billing@example.test' })
+  expect(r.paymentMethod).toEqual({ brand: 'visa', last4: '1111', expMonth: 8, expYear: 2099 })
+  expect(r.contact).toEqual({ name: 'Sample Org', email: 'billing@example.com' })
+})
+
+test('billing leaves an unparseable invoice date undated rather than guessing', () => {
+  const r = buildInfisicalBilling({
+    overview: { overview: { invoices: [{ id: 'in_x', date: '2026-13-45', amount: 1 }] } }
+  })
+
+  expect(r.invoices[0]?.date).toBeUndefined()
 })
 
 test('billing currentMtd sums only invoices dated to the current calendar month', () => {
   const r = buildInfisicalBilling(billingFixture)
 
-  expect(r.currentMtd).toBe(25) // only the thisMonthUnix invoice (A-3, $25); A-1/A-2 are older
+  expect(r.currentMtd).toBe(25) // only this month's invoice (A-3, $25); A-1/A-2 are older
 })
 
 test('billing tolerates empty input and produces a valid summary + billing result', () => {
-  const empty = buildInfisicalBilling({ invoices: [] })
+  const empty = buildInfisicalBilling({})
 
   expect(empty.invoices).toEqual([])
   expect(empty.currentMtd).toBe(0)
   expect(empty.paymentMethod).toBeNull()
-  expect(empty.subscription).toMatchObject({ planSlug: 'unknown', quantity: 0, monthlySubtotal: 0 })
+  expect(empty.subscription).toMatchObject({ plan: 'unknown', quantity: 0, monthlySubtotal: 0 })
 
-  expect(validateCapabilityResult(buildInfisicalSummary({ invoices: [] }))).toEqual([])
-  expect(validateCapabilityResult(buildInfisicalBillingResult({ invoices: [] }))).toEqual([])
+  expect(validateCapabilityResult(buildInfisicalSummary({}))).toEqual([])
+  expect(validateCapabilityResult(buildInfisicalBillingResult({}))).toEqual([])
 })
 
 test('summary is a valid billing result carrying spend.mtd + the monthly spark + plan/seat stats', () => {
@@ -145,9 +148,9 @@ test('summary is a valid billing result carrying spend.mtd + the monthly spark +
   expect(account?.shape).toBe('record')
 
   if (account?.shape === 'record') {
-    expect(account.value.plan).toBe('pro')
+    expect(account.value.plan).toBe('Team Pro')
     expect(account.value.seats).toBe(3)
-    expect(account.value.baseFee).toBe(54)
+    expect(account.value.baseFee).toBe(30)
   }
 
   expect(result.summaries?.[0]?.basis).toBe('invoiced')
@@ -174,7 +177,8 @@ test('billing result exposes a downloadable invoices table + subscription/contac
 })
 
 test('billing result omits the payment-method keyvalue when no card is on file', () => {
-  const result = buildInfisicalBillingResult({ ...billingFixture, paymentMethods: [] })
+  const overview = billingFixture.overview?.overview
+  const result = buildInfisicalBillingResult({ overview: { overview: { ...overview, payment: null } } })
 
   expect(result.datasets.find((d) => d.id === 'paymentMethod')).toBeUndefined()
   expect(result.views?.some((v) => v.dataset === 'paymentMethod')).toBe(false)
@@ -183,19 +187,12 @@ test('billing result omits the payment-method keyvalue when no card is on file',
 // --- usage normalization ---
 
 const usageFixture: InfisicalUsageInput = {
-  plan: {
-    plan: { slug: 'pro', status: 'active', membersUsed: 4, identitiesUsed: 2, workspacesUsed: 7, memberLimit: 10 }
-  },
+  plan: { plan: { workspacesUsed: 7, workspaceLimit: null, memberLimit: 10, identityLimit: 5 } },
+  identities: { breakdown: { total: 6, userCount: 4, scopedCount: 2 } },
   productStats: {
     secretManager: { secretsCount: 128, environmentsCount: 3 },
     kms: { keysCount: 5 },
     customThing: { widgetsCount: 9 } // unknown group → humanized label
-  },
-  planTable: {
-    rows: [
-      { name: 'Audit logs', allowed: true, used: '29' },
-      { name: 'SAML SSO', allowed: false, used: '-' } // '-' normalizes to em-dash
-    ]
   }
 }
 
@@ -205,7 +202,7 @@ test('humanizeMetric drops the Count suffix, splits camelCase, title-cases the h
   expect(humanizeMetric('widgetsCount')).toBe('Widgets')
 })
 
-test('usage maps seats to count metrics, joins product counts, and the feature/limit matrix', () => {
+test('usage maps the identity split + projects to count metrics and joins product counts', () => {
   const result = buildInfisicalUsage(usageFixture)
 
   expect(validateCapabilityResult(result)).toEqual([])
@@ -217,7 +214,7 @@ test('usage maps seats to count metrics, joins product counts, and the feature/l
   if (metrics?.shape === 'table') {
     expect(metrics.rows).toEqual([
       { label: 'Members', value: 4, unit: 'seats', limit: 10, cost: null },
-      { label: 'Machine identities', value: 2, unit: 'seats', limit: null, cost: null },
+      { label: 'Machine identities', value: 2, unit: 'seats', limit: 5, cost: null },
       { label: 'Projects', value: 7, unit: 'projects', limit: null, cost: null }
     ])
   }
@@ -231,17 +228,6 @@ test('usage maps seats to count metrics, joins product counts, and the feature/l
     // (product, metric) uniquely identifies a resource row → the ledger key.
     expect(products.key).toEqual(['product', 'metric'])
   }
-
-  const features = result.datasets.find((d) => d.id === 'features')
-
-  if (features?.shape === 'table') {
-    expect(features.rows).toEqual([
-      { name: 'Audit logs', allowed: 'Yes', used: '29' },
-      { name: 'SAML SSO', allowed: 'No', used: '—' }
-    ])
-    // the feature name is unique in the plan matrix → the ledger key.
-    expect(features.key).toBe('name')
-  }
 })
 
 test('usage tolerates empty input and stays a valid result with no money summary', () => {
@@ -250,7 +236,6 @@ test('usage tolerates empty input and stays a valid result with no money summary
   expect(validateCapabilityResult(result)).toEqual([])
   expect(result.summaries).toBeUndefined() // seats carry no cost → no usage.primary
   expect(result.datasets.find((d) => d.id === 'products')).toBeUndefined()
-  expect(result.datasets.find((d) => d.id === 'features')).toBeUndefined()
 })
 
 // --- members normalization (SYNTHETIC roster) ---
