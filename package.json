@@ -35,7 +35,7 @@
     "@oxlint/binding-win32-x64-msvc": "^1.98.0",
     "@stylistic/eslint-plugin": "^6.1.0",
     "@types/node": "catalog:",
-    "@vitest/coverage-v8": "^4.1.12",
+    "@vitest/coverage-v8": "^5.1.2",
     "oxfmt": "^0.83.0",
     "oxlint": "^1.98.0",
     "playwright": "^1.66.0",
