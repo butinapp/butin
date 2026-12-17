@@ -1,7 +1,6 @@
 'use client'
 
-import { useDocsSearch } from 'fumadocs-core/search/client'
-import { oramaStaticClient } from 'fumadocs-core/search/client/orama-static'
+import { useStaticSearch } from 'fumadocs-core/search/client'
 import {
   SearchDialog,
   SearchDialogClose,
@@ -15,19 +14,17 @@ import {
   type SharedProps
 } from 'fumadocs-ui/components/dialog/search'
 
-// Fumadocs' own DefaultSearchDialog, with one import changed: `fetchClient` (which asks a search route about each
-// keystroke) becomes `oramaStaticClient` (which downloads the whole index once and queries it in the browser). There
-// is no `type: 'static'` switch on RootProvider in 16.10.2 — replacing the dialog is the supported extension point,
-// so this file exists to change a single line and must be re-diffed against the shipped component on a fumadocs bump.
+// Fumadocs' DefaultSearchDialog on the static index: `useStaticSearch` downloads the whole exported index once and
+// queries it in the browser, since the site has no server to answer a search route. RootProvider has no static switch,
+// so replacing the dialog is the extension point, and this file must be re-diffed against the shipped component on a
+// fumadocs bump.
 //
 // `from` must match the route path in app/static.json/route.ts.
-const client = oramaStaticClient({ from: '/static.json' })
-
 export default function StaticSearchDialog(props: SharedProps) {
-  const { search, setSearch, query } = useDocsSearch({ client })
+  const search = useStaticSearch({ from: '/static.json' })
 
   return (
-    <SearchDialog search={search} onSearchChange={setSearch} isLoading={query.isLoading} {...props}>
+    <SearchDialog {...search} {...props}>
       <SearchDialogOverlay />
       <SearchDialogContent>
         <SearchDialogHeader>
@@ -35,7 +32,7 @@ export default function StaticSearchDialog(props: SharedProps) {
           <SearchDialogInput />
           <SearchDialogClose />
         </SearchDialogHeader>
-        <SearchDialogList items={query.data !== 'empty' ? query.data : null} />
+        <SearchDialogList />
       </SearchDialogContent>
       <SearchDialogFooter />
     </SearchDialog>
