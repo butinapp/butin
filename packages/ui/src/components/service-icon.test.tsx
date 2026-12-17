@@ -33,7 +33,8 @@ test('falls back to a dot when neither icon nor name is supplied', () => {
 
   const dot = container.querySelectorAll('span')[1]
 
-  expect(dot).toHaveStyle({ backgroundColor: 'var(--border)' })
+  // The declared value, not the computed one: jsdom resolves `var()` against the document, which defines no tokens.
+  expect(dot.style.backgroundColor).toBe('var(--border)')
 })
 
 test('a ServiceIconProvider resolver draws its own node, keyed by id, sized to the box', () => {

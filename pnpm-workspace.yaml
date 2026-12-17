@@ -7,6 +7,9 @@ overrides:
   react-dom: 'catalog:'
   '@types/react': 'catalog:'
   '@types/react-dom': 'catalog:'
+  # One @types/node across the graph: vitest takes it as an optional peer, so a second copy splits vitest in two and
+  # jest-dom's matcher augmentation lands on the instance the tests don't import.
+  '@types/node': 'catalog:'
   # cheerio pulls undici for its URL loader, which no plugin calls; the pin keeps the resolved copy past the
   # advisories against the 7.x line so the audit stays clean.
   undici: '^7.29.0'
@@ -35,11 +38,11 @@ catalog:
   '@types/react': ^19.3.4
   '@types/react-dom': ^19.3.0
   '@testing-library/react': ^16.3.3
-  '@testing-library/jest-dom': ^7.0.1
+  '@testing-library/jest-dom': ^8.0.0
   '@testing-library/user-event': ^14.6.15
-  jsdom: ^30.1.3
+  jsdom: ^31.3.0
   # Toolchain shared across packages.
-  vitest: ^4.1.12
+  vitest: ^5.1.2
   '@types/node': ^25.9.13
   # Runtime libs shared across packages.
   zod: ^4.6.7
