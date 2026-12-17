@@ -1,57 +1,71 @@
 // Synthetic sample GENERATORS for the demo seed — each builds a raw service-response bundle purely from the
 // seeded synthetic toolkit (no literal data), and `pnpm seed-demo` draws it through the SAME `build` the live
-// collector uses. Money on the wire is CENTS (invoice totals + usage line-item costs); the *_usd limits are
-// already dollars; created/period_start/timestamp/last_use are unix SECONDS. The build normalizes cents→USD.
+// collector uses. Invoice totals on the wire are CENTS; the costs report's `amount.value` and the *_usd limits
+// are already dollars; created/last_use are unix SECONDS. The build normalizes cents→USD.
 // `documents` caps invoice history + key/usage lists; `users` drives the org roster.
 
 import type { SampleConfig, SampleGen } from '@butinapp/sdk/testing'
 
-import type { OpenaiBillingRaw, OpenaiKeysRaw, OpenaiMembersRaw, RawDailyCost, RawInvoice } from './main.js'
+import type { OpenaiBillingRaw, OpenaiKeysRaw, OpenaiMembersRaw, RawCostPage, RawInvoice } from './main.js'
 
 // A masked key hint in OpenAI's already-redacted wire shape (sk-<segment>…<4>) — never a real secret.
 const maskedSk = (g: SampleGen): string => `sk-${g.pick(['svcac', 'proj', 'user'])}${'*'.repeat(4)}${g.last4()}`
 
-// One arrears invoice per month, dated by period_start (the usage month), issued the 1st of the next month.
-// Totals climb so the monthly-spend chart has a visible trend.
+// One arrears invoice per month, issued the 1st of the month after the usage it bills. Totals climb so the
+// monthly-spend chart has a visible trend.
 const invoiceHistory = (g: SampleGen, n: number, baseCents: number, growthCents: number): RawInvoice[] =>
   g.repeat(n, (i) => {
     const total = baseCents + i * growthCents
+    const id = g.id('in')
 
     return {
-      id: g.id('in'),
+      id,
       number: `INV-00${40 + i}`,
       total,
       amount_due: total,
       tax: Math.round(total * 0.05),
-      created: g.monthsAgo(i).startEpochSec, // issued the 1st of the billed month
-      period_start: g.monthsAgo(i + 1).startEpochSec, // usage month = the previous month
-      period_end: g.monthsAgo(i).startEpochSec,
-      status: 'paid',
-      hosted_invoice_url: g.url('invoice', g.id('hi')),
-      pdf_url: `https://example.invalid/invoice/${g.id('pdf')}.pdf`
+      created: g.monthsAgo(i).startEpochSec,
+      status: 'finalized',
+      payment_status: 'paid',
+      download_url: `/v1/dashboard/billing/invoices/${id}/pdf?download_token=${g.id('tok')}`
     }
   })
 
-// Current-month daily usage, deterministic walk: a few model line items per day, costs in CENTS.
-const usageDays = (g: SampleGen, days: number, base: number, slope: number): RawDailyCost[] =>
-  g.repeat(days, (i) => ({
-    timestamp: g.pastEpochSec(days - i),
-    line_items: [
-      { name: 'gpt, input', cost: base + i * slope, project_id: 'proj_default', project_name: 'Default' },
-      {
-        name: 'gpt, output',
-        cost: Math.round((base + i * slope) * 0.6),
-        project_id: 'proj_default',
-        project_name: 'Default'
-      },
-      {
-        name: 'reasoning, input',
-        cost: Math.round((base + i * slope) * 0.25),
-        project_id: 'proj_rt',
-        project_name: 'Realtime'
-      }
-    ]
-  }))
+// Current-month daily costs in DOLLARS, deterministic walk, as the report returns them under each grouping:
+// two projects per day by project, a few model line items per day by line item.
+const costDays = (g: SampleGen, orgId: string, days: number, base: number, slope: number) => {
+  const bucket = (i: number, results: Array<{ value: number; project?: [string, string]; lineItem?: string }>) => ({
+    start_time_iso: `${g.day(days - i).date}T00:00:00`,
+    results: results.map((r) => ({
+      amount: { value: r.value, currency: 'usd' },
+      organization_id: orgId,
+      project_id: r.project?.[0] ?? null,
+      project_name: r.project?.[1] ?? null,
+      line_item: r.lineItem ?? null
+    }))
+  })
+  const spend = (i: number) => base + i * slope
+
+  const byProject: RawCostPage = {
+    data: g.repeat(days, (i) =>
+      bucket(i, [
+        { value: spend(i) * 1.6, project: ['proj_default', 'Default'] },
+        { value: spend(i) * 0.25, project: ['proj_rt', 'Realtime'] }
+      ])
+    )
+  }
+  const byLineItem: RawCostPage = {
+    data: g.repeat(days, (i) =>
+      bucket(i, [
+        { value: spend(i), lineItem: 'gpt, input' },
+        { value: spend(i) * 0.6, lineItem: 'gpt, output' },
+        { value: spend(i) * 0.25, lineItem: 'reasoning, input' }
+      ])
+    )
+  }
+
+  return { byProject, byLineItem }
+}
 
 export const sampleOpenaiBilling = (g: SampleGen, config: SampleConfig): OpenaiBillingRaw => {
   const n = Math.min(config.documents, 5)
@@ -69,11 +83,11 @@ export const sampleOpenaiBilling = (g: SampleGen, config: SampleConfig): OpenaiB
     perOrgUsage: [
       {
         org: { id: 'org-prod', title: prod, personal: false },
-        usage: { daily_costs: usageDays(g, config.days, g.amountCents(1_000, 2_000), 60) }
+        ...costDays(g, 'org-prod', config.days, g.money(10, 20), 0.6)
       },
       {
         org: { id: 'org-int', title: internal, personal: false },
-        usage: { daily_costs: usageDays(g, config.days, g.amountCents(150, 350), 10) }
+        ...costDays(g, 'org-int', config.days, g.money(1.5, 3.5), 0.1)
       }
     ]
   }
@@ -131,14 +145,23 @@ export const sampleOpenaiMembers = (g: SampleGen, config: SampleConfig): OpenaiM
   return {
     lists: [
       {
-        data: roster.map((p, i) => ({ id: p.id, name: p.name, email: p.email, role: i === 0 ? 'owner' : 'reader' }))
+        members: {
+          data: roster.map((p, i) => ({
+            role: i === 0 ? 'owner' : 'reader',
+            user: { id: p.id, name: p.name, email: p.email }
+          }))
+        }
       },
       {
-        // The first member also belongs to the second org — first occurrence wins; a svc account has a null name.
-        data: [
-          ...(first ? [{ id: first.id, name: first.name, email: first.email, role: 'reader' }] : []),
-          { id: g.id('usr'), name: null, email: g.person().email, role: 'reader' }
-        ]
+        // The first member also belongs to the second org — first occurrence wins; one member has no name set,
+        // and the service account is left out of the roster.
+        members: {
+          data: [
+            ...(first ? [{ role: 'reader', user: { id: first.id, name: first.name, email: first.email } }] : []),
+            { role: 'reader', user: { id: g.id('usr'), name: null, email: g.person().email } },
+            { role: 'owner', is_service_account: true, user: { id: g.id('usr'), name: 'deploy-bot' } }
+          ]
+        }
       }
     ]
   }
