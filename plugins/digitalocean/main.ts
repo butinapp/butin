@@ -256,7 +256,7 @@ const resolveTeam = async (ctx: CollectContext<DigitalOceanConfig>, url: string)
 
 // ── Summary + Billing: the shared billing fetch ──────────────────────────────────────
 
-const fetchBillingHistory = async (
+export const fetchBillingHistory = async (
   ctx: CollectContext<DigitalOceanConfig>,
   url: string
 ): Promise<RawBillingHistoryEntry[]> => {
@@ -267,10 +267,13 @@ const fetchBillingHistory = async (
       listBillingHistory: { billing_history?: RawBillingHistoryEntry[] | null; meta?: { total?: number | null } | null }
     }>(ctx, url, Q_HISTORY, { listBillingHistoryRequest: { page, per_page: HISTORY_PAGE_SIZE } })
     const batch = res.listBillingHistory?.billing_history ?? []
+    const total = res.listBillingHistory?.meta?.total
 
     rows.push(...batch)
 
-    if (batch.length === 0 || rows.length >= (res.listBillingHistory?.meta?.total ?? rows.length)) {
+    // A short page is the end of the list on its own; a declared `meta.total` just ends the walk one request
+    // earlier. Keyed off the page size rather than the total so a response that omits the total still pages.
+    if (batch.length < HISTORY_PAGE_SIZE || (total != null && rows.length >= total)) {
       break
     }
   }
