@@ -9,13 +9,12 @@
     "dev": "next dev",
     "build": "next build",
     "og": "node scripts/generate-og.mjs",
-    "start": "next start",
-    "postinstall": "fumadocs-mdx"
+    "start": "next start"
   },
   "dependencies": {
-    "fumadocs-core": "^16.20.6",
-    "fumadocs-mdx": "^15.6.6",
-    "fumadocs-ui": "^16.20.6",
+    "fumadocs-core": "^17.0.1",
+    "fumadocs-mdx": "^16.1.4",
+    "fumadocs-ui": "^17.0.1",
     "next": "^16.5.2",
     "react": "catalog:",
     "react-dom": "catalog:"
