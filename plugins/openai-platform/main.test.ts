@@ -1,4 +1,5 @@
 import { resultValidator, validateSamples } from '@butinapp/sdk/testing'
+import { setReportingZone } from '@butinapp/sdk/util'
 import { describe, expect, it, test } from 'vitest'
 
 import {
@@ -14,6 +15,8 @@ import {
   openaiPlugin,
   parseMintedSession,
   type RawApiKeyList,
+  type RawCostBucket,
+  type RawCostResult,
   type RawOrgInvoices,
   type RawOrgUserList,
   type RawOrgUsage,
@@ -36,17 +39,22 @@ test('every capability declares a sample that is contract-valid', () => {
 
 describe('buildOpenaiMembers', () => {
   const orgA: RawOrgUserList = {
-    data: [
-      { id: 'user-1', name: 'Ada Byron', email: 'ada@acme.test', role: 'owner' },
-      { id: 'user-2', name: 'Grace Mol', email: 'grace@acme.test', role: 'reader' }
-    ]
+    members: {
+      data: [
+        { role: 'owner', user: { id: 'user-1', name: 'Jane Doe', email: 'jane@example.com' } },
+        { role: 'reader', user: { id: 'user-2', name: 'John Doe', email: 'john@example.com' } }
+      ]
+    }
   }
   const orgB: RawOrgUserList = {
     // user-1 also belongs to the second org — first occurrence wins.
-    data: [
-      { id: 'user-1', name: 'Ada Byron', email: 'ada@acme.test', role: 'reader' },
-      { id: 'user-3', name: null, email: 'svc@acme.test', role: 'reader' }
-    ]
+    members: {
+      data: [
+        { role: 'reader', user: { id: 'user-1', name: 'Jane Doe', email: 'jane@example.com' } },
+        { role: 'reader', user: { id: 'user-3', name: null, email: 'test.user@example.com' } },
+        { role: 'owner', is_service_account: true, user: { id: 'user-svc', name: 'deploy-bot' } }
+      ]
+    }
   }
 
   it('merges work-org user lists and dedupes by id (first wins)', () => {
@@ -56,21 +64,26 @@ describe('buildOpenaiMembers', () => {
     expect(members.find((m) => m.id === 'user-1')?.role).toBe('owner')
   })
 
+  it('leaves service accounts out of the roster', () => {
+    expect(buildOpenaiMembers([orgB]).members.map((m) => m.id)).not.toContain('user-svc')
+  })
+
   it('maps name/email/role and tolerates a null name', () => {
     const member = buildOpenaiMembers([orgB]).members.find((m) => m.id === 'user-3')!
 
-    expect(member).toMatchObject({ email: 'svc@acme.test', role: 'reader' })
+    expect(member).toMatchObject({ email: 'test.user@example.com', role: 'reader' })
     expect(member.name).toBeUndefined()
   })
 
   it('handles empty / absent input', () => {
     expect(buildOpenaiMembers(null).members).toEqual([])
-    expect(buildOpenaiMembers([{ data: [] }]).members).toEqual([])
+    expect(buildOpenaiMembers([{}, { members: { data: [] } }]).members).toEqual([])
   })
 })
 
-// Synthetic fixtures. Money fields (total/amount_due/tax/cost) are in CENTS; created/period_start are unix
-// seconds; sensitive_id is the already-masked key hint OpenAI returns. No real keys/orgs/emails.
+// Synthetic fixtures. Invoice money fields (total/amount_due/tax) are in CENTS, the costs report's
+// amount.value in dollars; created is unix seconds; sensitive_id is the already-masked key hint OpenAI
+// returns. No real keys/orgs/emails.
 const LIMITS: SpendLimits = { softLimitUsd: 4999.99998, hardLimitUsd: 19999.99998, planTitle: 'Pay-as-you-go' }
 
 // ── billing: invoice history ─────────────────────────────────────────────────────────────
@@ -86,9 +99,9 @@ const SMALL_ORG: RawOrgInvoices = {
       amount_due: 26_924,
       tax: 1_282,
       created: 1_780_349_191, // 2026-06-01
-      status: 'paid',
-      hosted_invoice_url: 'https://invoice.example/i/hosted2',
-      pdf_url: 'https://pay.example/invoice/pdf2'
+      status: 'finalized',
+      payment_status: 'paid',
+      download_url: '/v1/dashboard/billing/invoices/in_2/pdf?download_token=tok2'
     },
     {
       id: 'in_1',
@@ -97,9 +110,9 @@ const SMALL_ORG: RawOrgInvoices = {
       amount_due: 42_973,
       tax: 2_046,
       created: 1_777_674_083, // 2026-05-01
-      status: 'paid',
-      hosted_invoice_url: 'https://invoice.example/i/hosted1',
-      pdf_url: null
+      status: 'finalized',
+      payment_status: 'paid',
+      download_url: '/v1/dashboard/billing/invoices/in_1/pdf?download_token=tok1'
     }
   ]
 }
@@ -115,9 +128,9 @@ const BIG_ORG: RawOrgInvoices = {
       amount_due: 8_018_914,
       tax: 0,
       created: 1_781_040_000, // 2026-06-10
-      status: 'paid',
-      hosted_invoice_url: 'https://invoice.example/i/big56',
-      pdf_url: 'https://pay.example/invoice/big56'
+      status: 'finalized',
+      payment_status: 'paid',
+      download_url: null
     }
   ]
 }
@@ -131,8 +144,6 @@ describe('buildOpenaiBilling', () => {
     expect(first.amountDue).toBeCloseTo(269.24, 2)
     expect(first.tax).toBeCloseTo(12.82, 2)
     expect(first.date).toBe('2026-06-01')
-    expect(first.hostedUrl).toBe('https://invoice.example/i/hosted2')
-    expect(first.pdfUrl).toBe('https://pay.example/invoice/pdf2')
     expect(first.orgName).toBe('Acme Dev')
     expect(r.limits.softLimitUsd).toBeCloseTo(4999.99998, 4)
   })
@@ -154,29 +165,22 @@ describe('buildOpenaiBilling', () => {
     expect(r.orgs[1]!.count).toBe(2)
   })
 
-  it('dates by usage-period start when present (arrears), not created', () => {
+  it('shows the payment status over the document lifecycle, falling back to the lifecycle', () => {
     const r = buildOpenaiBilling(
       [
         {
-          orgId: 'org-arrears',
-          orgName: 'Arrears',
+          orgId: 'org-x',
+          orgName: 'X',
           invoices: [
-            {
-              id: 'in_arrears',
-              total: 8_018_914,
-              created: 1_780_349_191, // 2026-06-01 (issued)
-              period_start: 1_777_689_600, // 2026-05-02 (usage month: May)
-              period_end: 1_780_368_000,
-              status: 'paid'
-            }
+            { id: 'in_paid', created: 1_780_349_191, status: 'finalized', payment_status: 'paid' },
+            { id: 'in_draft', created: 1_777_674_083, status: 'draft' }
           ]
         }
       ],
       LIMITS
     )
 
-    // Booked into May (the usage month), not June (the issue month).
-    expect(r.invoices[0]!.date).toBe('2026-05-02')
+    expect(r.invoices.map((i) => i.status)).toEqual(['paid', 'draft'])
   })
 
   it('returns a fully-shaped report for empty input', () => {
@@ -199,7 +203,6 @@ describe('buildOpenaiBilling', () => {
     expect(inv.status).toBe('unknown')
     expect(inv.number).toBeNull()
     expect(inv.date).toBeUndefined()
-    expect(inv.hostedUrl).toBeNull()
   })
 
   it('handles null input', () => {
@@ -212,45 +215,85 @@ describe('buildOpenaiBilling', () => {
 
 // ── billing: current-month spend ───────────────────────────────────────────────────────
 
-// line-item `cost` is CENTS; fixtures use cents so the dollar totals (190, 185, 160…) read as cents/100.
+// One costs-report bucket: its UTC day as the report writes it, plus results in dollars attributed to `org`.
+const bucket = (day: string, org: string, results: RawCostResult[]): RawCostBucket => ({
+  start_time_iso: `${day}T00:00:00`,
+  results: results.map((r) => ({ organization_id: org, ...r }))
+})
+const usd = (value: number) => ({ value, currency: 'usd' })
+
+// The same spend under both groupings: by project (Default 150 + Realtime 25 on Jun 1, Default 10 on Jun 2) and
+// by line item (gpt-5.5 input 100 + output 50, o3 input 25 on Jun 1; gpt-5.5 input 10 on Jun 2).
 const PROD: RawOrgUsage = {
   org: { id: 'org-PROD', title: 'Acme Prod', personal: false },
-  usage: {
-    daily_costs: [
-      {
-        timestamp: 1_780_272_000, // 2026-06-01
-        line_items: [
-          { name: 'gpt-5.5, input', cost: 10_000, project_id: 'proj_A', project_name: 'Default' },
-          { name: 'gpt-5.5, output', cost: 5_000, project_id: 'proj_A', project_name: 'Default' },
-          { name: 'o3, input', cost: 2_500, project_id: 'proj_B', project_name: 'Realtime' }
-        ]
-      },
-      {
-        timestamp: 1_780_358_400, // 2026-06-02
-        line_items: [{ name: 'gpt-5.5, input', cost: 1_000, project_id: 'proj_A', project_name: 'Default' }]
-      }
+  byProject: {
+    data: [
+      bucket('2026-06-01', 'org-PROD', [
+        { amount: usd(150), project_id: 'proj_A', project_name: 'Default' },
+        { amount: usd(25), project_id: 'proj_B', project_name: 'Realtime' }
+      ]),
+      bucket('2026-06-02', 'org-PROD', [{ amount: usd(10), project_id: 'proj_A', project_name: 'Default' }])
+    ]
+  },
+  byLineItem: {
+    data: [
+      bucket('2026-06-01', 'org-PROD', [
+        { amount: usd(100), line_item: 'gpt-5.5, input' },
+        { amount: usd(50), line_item: 'gpt-5.5, output' },
+        { amount: usd(25), line_item: 'o3, input' }
+      ]),
+      bucket('2026-06-02', 'org-PROD', [{ amount: usd(10), line_item: 'gpt-5.5, input' }])
     ]
   }
 }
 
 const INTERNAL: RawOrgUsage = {
   org: { id: 'org-INT', title: 'Acme Internal', personal: false },
-  usage: {
-    daily_costs: [
-      {
-        timestamp: 1_780_272_000, // 2026-06-01
-        line_items: [{ name: 'gpt-5.5, input', cost: 500, project_id: 'proj_C', project_name: 'Codex users' }]
-      }
-    ]
-  }
+  byProject: {
+    data: [bucket('2026-06-01', 'org-INT', [{ amount: usd(5), project_id: 'proj_C', project_name: 'Codex users' }])]
+  },
+  byLineItem: { data: [bucket('2026-06-01', 'org-INT', [{ amount: usd(5), line_item: 'gpt-5.5, input' }])] }
 }
 
 describe('buildOpenaiSpend', () => {
-  it('sums a grand total across orgs (cents → USD)', () => {
+  it('sums a grand total across orgs from the by-project grouping (already dollars)', () => {
     const r = buildOpenaiSpend([PROD, INTERNAL], '2026-06-09T18:00:00.000Z', '2026-06')
 
-    expect(r.grandTotal).toBe(190) // 100+50+25+10 + 5
+    expect(r.grandTotal).toBe(190) // 150+25+10 + 5
     expect(r.currentMtd).toBe(190) // captured in the same month it covers → MTD
+  })
+
+  it('counts only rows attributed to the queried org, and reads a string amount', () => {
+    const r = buildOpenaiSpend(
+      [
+        {
+          org: { id: 'org-PARENT', title: 'Parent' },
+          byProject: {
+            data: [
+              bucket('2026-06-01', 'org-PARENT', [{ amount: { value: '12.5', currency: 'usd' }, project_id: 'p' }]),
+              bucket('2026-06-01', 'org-CHILD', [{ amount: usd(1000), project_id: 'q' }])
+            ]
+          },
+          byLineItem: {}
+        }
+      ],
+      '2026-06-09T18:00:00.000Z',
+      '2026-06'
+    )
+
+    expect(r.grandTotal).toBe(12.5)
+  })
+
+  it('keeps each bucket on its UTC day whatever the reporting zone', () => {
+    setReportingZone('America/Toronto')
+
+    try {
+      const r = buildOpenaiSpend([PROD], '2026-06-09T18:00:00.000Z', '2026-06')
+
+      expect(r.daily.map((d) => d.date)).toEqual(['2026-06-01', '2026-06-02'])
+    } finally {
+      setReportingZone('utc')
+    }
   })
 
   it('only reports MTD when the report covers the current (captured) month', () => {
@@ -281,7 +324,7 @@ describe('buildOpenaiSpend', () => {
 // ── usage: the current-month $ breakdown (project × model) ─────────────────────────────────
 
 describe('buildOpenaiUsage', () => {
-  it('aggregates spend by project across orgs (cents → USD), sorted desc with shares + a stable key', () => {
+  it('aggregates spend by project across orgs, sorted desc with shares + a stable key', () => {
     const u = buildOpenaiUsage([PROD, INTERNAL])
 
     expect(u.total).toBe(190)
@@ -295,7 +338,7 @@ describe('buildOpenaiUsage', () => {
     expect(u.byProject[0]!.share).toBeCloseTo(160 / 190, 4)
   })
 
-  it('aggregates spend by model (line-item name up to the first comma)', () => {
+  it('aggregates spend by model from the by-line-item grouping (name up to the first comma)', () => {
     const u = buildOpenaiUsage([PROD, INTERNAL])
 
     expect(u.byModel.map((m) => [m.model, m.spend])).toEqual([
@@ -430,6 +473,18 @@ describe('buildOpenaiBillingTab', () => {
     expect(orgs?.shape === 'table' && orgs.key).toBe('orgId')
     expect(invoices?.shape === 'table' && invoices.key).toBe('id')
     expect(invoices?.shape === 'table' && invoices.rows.find((row) => row.status === 'paid')?.id).toBe('in_b1')
+  })
+
+  it('downloads through fetchFile, each row carrying the org it is listed back from', () => {
+    const r = buildOpenaiBillingTab(buildOpenaiBilling([SMALL_ORG], LIMITS))
+    const invoices = r.datasets.find((d) => d.id === 'invoices')
+    const view = (r.views ?? []).find((v) => v.type === 'table' && v.dataset === 'invoices')
+
+    expect(view?.type === 'table' && view.files?.source).toEqual({ fetch: true })
+    expect(invoices?.shape === 'table' && invoices.rows.map((row) => [row.id, row.orgId])).toEqual([
+      ['in_2', 'org-small'],
+      ['in_1', 'org-small']
+    ])
   })
 
   it('drops a section with zero rows', () => {
