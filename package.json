@@ -31,7 +31,7 @@
     "record": "pnpm --filter @butinapp/recorder dev"
   },
   "devDependencies": {
-    "@oxfmt/binding-win32-x64-msvc": "^0.75.0",
+    "@oxfmt/binding-win32-x64-msvc": "^0.83.0",
     "@oxlint/binding-win32-x64-msvc": "^1.98.0",
     "@stylistic/eslint-plugin": "^6.1.0",
     "@types/node": "catalog:",
@@ -47,7 +47,7 @@
   "devEngines": {
     "runtime": {
       "name": "node",
-      "version": "24.18.0",
+      "version": "24.24.0",
       "onFail": "download"
     }
   },
