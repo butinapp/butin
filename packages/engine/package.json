@@ -13,7 +13,7 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "electron": "^44.13.1",
+    "electron": "^45.8.0",
     "vitest": "catalog:"
   }
 }
