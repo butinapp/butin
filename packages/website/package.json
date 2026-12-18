@@ -26,7 +26,7 @@
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
     "tailwindcss": "catalog:",
-    "typescript": "^6.0.3",
+    "typescript": "^7.0.2",
     "wrangler": "4.175.0"
   }
 }
