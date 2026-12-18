@@ -79,13 +79,20 @@ jobs:
           if [ "$EVENT" != "push" ]; then DRY="--dry-run"; fi
           pnpm --filter @butinapp/sdk --filter @butinapp/shapes --filter @butinapp/ui publish --access public --no-git-checks --provenance $DRY
       # A publish that reached the registry without an attestation is a publish to roll back, not to trust.
+      # The registry's metadata trails the publish by a few seconds to minutes, so each package is polled before
+      # its attestation counts as missing.
       - name: Verify the provenance attestation
         if: github.event_name == 'push'
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           for pkg in sdk shapes ui; do
-            url=$(npm view "@butinapp/$pkg@$VERSION" dist.attestations.url 2>/dev/null || true)
+            url=""
+            for _ in $(seq 12); do
+              url=$(npm view "@butinapp/$pkg@$VERSION" dist.attestations.url 2>/dev/null || true)
+              if [ -n "$url" ]; then break; fi
+              sleep 10
+            done
             if [ -z "$url" ]; then
               echo "::error::@butinapp/$pkg@$VERSION has no provenance attestation on the registry"
               exit 1
