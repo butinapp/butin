@@ -14,6 +14,13 @@ export type TransportConfig = {
   // Must match the Electron window UA for `electron` transport (server actions key off it).
   userAgent?: string
   defaultHeaders?: Record<string, string>
+  // The origin of the service's own pages (e.g. 'https://console.example.com'). A request to that origin goes
+  // out as the fetch() one of those pages makes — `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: cors`,
+  // `Sec-Fetch-Dest: empty` — which an API that refuses cross-origin requests checks. On the `electron` engine
+  // this is the only way to send them: net.request rejects Sec-Fetch-* set by hand and otherwise sends
+  // `Sec-Fetch-Site: none`; given the origin, Chromium derives the same-origin value itself. Requests to any other
+  // origin are unaffected. A Sec-Fetch-* header in `defaultHeaders` overrides the matching default.
+  origin?: string
   // Whether to replay the captured session cookie on each request (default true). Set false for APIs
   // authed purely by a header (bearer-token / spa-bearer) that send NO cookie in the browser: the jar is
   // captured as one flat `name=value; …` string spanning every cookieDomain, so on a multi-

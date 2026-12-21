@@ -63,6 +63,8 @@ Every service is a point in a 3-axis space. Butin's job is to make each axis dec
 **Transport** — `plugin.transport.engine`
 
 - `node` — axios over Node TLS. Most services. Use when the request needs `Origin`/`Sec-Fetch-*` headers (forbidden on Electron `net.request`).
+  The exception is same-origin Fetch Metadata: an `electron` plugin whose API refuses requests that don't carry it declares `transport.origin` (the
+  service's page origin), and requests to that origin go out as the page's own `fetch()` (`Sec-Fetch-Site: same-origin`, `Mode: cors`, `Dest: empty`).
 - `electron` — Electron `net.request` presenting the real browser's TLS identity. **Required** for sites whose edge only accepts a real browser (claude.ai, anthropic, xAI, ably,
   cerebras) and rejects a plain Node client. Set `transport.requiresBrowserEngine: true` (readable alias that forces `electron`). The request UA **must match** the sign-in window UA
   — `cf_clearance` is bound to (IP, UA, TLS identity).
