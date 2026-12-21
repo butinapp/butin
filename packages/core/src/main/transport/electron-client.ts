@@ -19,6 +19,7 @@ const collect = (opts: {
   session?: Session
   maxRedirects?: number
   timeout?: number
+  origin?: string
 }): Promise<ButinResponse> =>
   new Promise((resolve, reject) => {
     const timeoutMs = opts.timeout ?? REQUEST_TIMEOUT_MS
@@ -29,11 +30,16 @@ const collect = (opts: {
     // capture/offscreen-boot wrote to — including HttpOnly + promote-on-quit cookies (cf_clearance, legacy
     // SSO). Without this it falls to Electron's global default session, which holds none of the captured
     // cookies.
+    // `origin` makes Chromium stamp the Fetch Metadata of a request issued from that origin (`Sec-Fetch-Site:
+    // same-origin` for the service's own pages). Without it net.request sends `Sec-Fetch-Site: none`, and it
+    // rejects `Sec-Fetch-Mode` set by hand (ERR_INVALID_ARGUMENT), so the shared client only adds that header
+    // alongside an origin.
     const request = net.request({
       method: opts.method,
       url: opts.url,
       session: opts.session,
-      redirect: manualRedirect ? 'manual' : 'follow'
+      redirect: manualRedirect ? 'manual' : 'follow',
+      ...(opts.origin ? { origin: opts.origin } : {})
     })
     let settled = false
 

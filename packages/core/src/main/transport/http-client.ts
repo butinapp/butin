@@ -23,6 +23,9 @@ export type RawSend = (req: {
   responseType?: RequestOptions['responseType']
   maxRedirects?: number
   timeout?: number
+  // Set when the request targets the plugin's declared page origin (`transport.origin`): the initiator a browser
+  // engine derives `Sec-Fetch-Site` from.
+  origin?: string
 }) => Promise<ButinResponse>
 
 // The header names a transport writes for the values applied centrally. HTTP header names are case-insensitive,
@@ -48,6 +51,17 @@ const pacingKey = (url: string): string => {
   }
 }
 
+const originOf = (url: string | undefined): string | undefined => {
+  try {
+    return url ? new URL(url).origin : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// The Fetch Metadata of a fetch() issued by a page to its own origin.
+const SAME_ORIGIN_FETCH = { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' }
+
 // Whether any casing of `name` is already present. Header names are case-insensitive, so a plugin that declares
 // `content-type` must not also receive a `Content-Type` default — that puts the header on the wire twice.
 const hasHeader = (headers: Record<string, string>, name: string): boolean => {
@@ -63,12 +77,14 @@ export const createHttpClient = (
   opts: HttpClientOptions
 ): ButinClient => {
   const { cache, logTag, headerNames: name, decode } = opts
+  const pageOrigin = originOf(transport.origin)
 
   const request = async <T>(reqOpts: RequestOptions): Promise<ButinResponse<T>> => {
     const url =
       transport.baseUrl && !reqOpts.url.startsWith('http') ? `${transport.baseUrl}${reqOpts.url}` : reqOpts.url
     const method = reqOpts.method ?? 'GET'
     const { data: body, isJson, cacheKey } = encodeBody(reqOpts.body)
+    const origin = pageOrigin && originOf(url) === pageOrigin ? pageOrigin : undefined
 
     const doFetch = async (): Promise<ButinResponse> => {
       const auth = await resolveAuth()
@@ -91,6 +107,14 @@ export const createHttpClient = (
         headers[name.contentType] = 'application/json'
       }
 
+      if (origin) {
+        for (const [header, value] of Object.entries(SAME_ORIGIN_FETCH)) {
+          if (!hasHeader(headers, header)) {
+            headers[header] = value
+          }
+        }
+      }
+
       const t0 = Date.now()
       let res: ButinResponse
 
@@ -102,7 +126,8 @@ export const createHttpClient = (
           body,
           responseType: reqOpts.responseType,
           maxRedirects: reqOpts.maxRedirects,
-          timeout: reqOpts.timeout
+          timeout: reqOpts.timeout,
+          origin
         })
       } catch (err) {
         logRequestError(method, url, Date.now() - t0, logTag, err)

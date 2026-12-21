@@ -175,3 +175,45 @@ test('a JSON body does not add a second content-type when the caller already dec
     expect(defaulted['Content-Type']).toBe('application/json')
   })
 })
+
+test('a request to the declared page origin goes out as that page’s same-origin fetch; other origins do not', async () => {
+  const seen: { url: string; origin?: string; headers: Record<string, string> }[] = []
+  const raw = vi.fn(async (req: { url: string; origin?: string; headers: Record<string, string> }) => {
+    seen.push(req)
+
+    return ok({ v: 1 })
+  })
+  const client = createNodeClient({ origin: 'https://console.test' }, resolver, raw)
+
+  await client.get('https://console.test/api/me')
+  await client.get('https://files.test/x')
+
+  const [own, other] = seen
+
+  expect(own?.origin).toBe('https://console.test')
+  expect(own?.headers).toEqual(
+    expect.objectContaining({ 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' })
+  )
+  expect(other?.origin).toBeUndefined()
+  expect(Object.keys(other?.headers ?? {}).some((k) => k.toLowerCase().startsWith('sec-fetch-'))).toBe(false)
+})
+
+test('a Fetch Metadata header the plugin declares wins over the same-origin default, any casing', async () => {
+  let sent: Record<string, string> = {}
+  const raw = vi.fn(async (req: { headers: Record<string, string> }) => {
+    sent = req.headers
+
+    return ok({ v: 1 })
+  })
+  const client = createNodeClient(
+    { origin: 'https://console.test', defaultHeaders: { 'sec-fetch-dest': 'document' } },
+    resolver,
+    raw
+  )
+
+  await client.get('https://console.test/page')
+
+  expect(Object.entries(sent).filter(([k]) => k.toLowerCase() === 'sec-fetch-dest')).toEqual([
+    ['sec-fetch-dest', 'document']
+  ])
+})
