@@ -8,11 +8,10 @@ import {
   buildStatementsTable,
   type DesjComptesResponse,
   desjardinsPlugin,
-  encodeSignedForBody,
   fetchAllStatements,
+  fetchStatementFile,
   parseCards,
   parseHoldings,
-  parseStatements,
   relevesBodyForYear
 } from './main.js'
 
@@ -102,12 +101,8 @@ test('desjardins is an electron spa-bearer session (Bearer captured off the acce
   }
 
   expect(desjardinsPlugin.transport?.engine).toBe('electron')
-  // The credit-card /documents GET needs the gestionnaire-releve referer; the legacy debit flow drives one
-  // stateful AccèsWeb session, so downloads serialize (concurrency:1) — both live on transport.download.
-  expect(desjardinsPlugin.transport?.download).toEqual({
-    referer: 'https://accesdc.mouv.desjardins.com/credit/gestionnaire-releve/particulier/',
-    concurrency: 1
-  })
+  // The legacy debit flow drives one stateful AccèsWeb session, so downloads serialize.
+  expect(desjardinsPlugin.transport?.download).toEqual({ concurrency: 1 })
   expect(desjardinsPlugin.session?.requiredCookie).toBe('atk_accesd')
   expect(desjardinsPlugin.session?.cookieDomains).toContain('desjardins.com')
   expect(desjardinsPlugin.meta.category).toBe('finance')
@@ -187,161 +182,185 @@ test('buildDesjardinsAccounts omits empty drawers but always keeps the totals st
 
 // --- credit-card statements (downloadable table) ---
 
-const CARDS = [
-  {
-    numeroCompteJeton: '000000A000000000',
-    numeroCompteJetonSigne: 'AbC+dE/fG=',
-    descriptionLongue: 'Desjardins Remises World Elite Mastercard',
-    descriptionCourte: 'Remises World Elite Mastercard',
-    codeRolePartieEntente: 'P'
-  },
-  {
-    numeroCompteJeton: '111111B111111000',
-    numeroCompteJetonSigne: 'XyZ123=',
-    descriptionLongue: 'Carte prépayée Visa Desjardins',
-    descriptionCourte: 'Carte prépayée Visa',
-    codeRolePartieEntente: 'P'
-  }
-]
+const card = (id: string, libelle: string, last4: string) => ({
+  identificationCompte: id,
+  libelle,
+  carte: { numeroCarteMasque: `**** **** **** ${last4}` }
+})
 
-const RELEVES_LISTE = {
-  sommaireRelevesListe: [
-    { numeroCompteJeton: '000000A000000000', dateReleve: '2026-05-28', typeReleve: 'Individuel', uuidReleve: 'u1' },
-    { numeroCompteJeton: '000000A000000000', dateReleve: '2026-04-29', typeReleve: 'Individuel', uuidReleve: 'u2' },
-    { numeroCompteJeton: '111111B111111000', dateReleve: '2026-05-07', typeReleve: 'Individuel', uuidReleve: 'u3' }
-  ]
+const CARDS = [card('key-a', 'Carte Démo Or', '1111'), card('key-b', 'Carte Démo Prépayée', '2222')]
+
+const detention = (cards: unknown[]) => ({ detention: { comptes: cards } })
+
+type Post = { url: string; body: { intervalleRecherche: { dateDebut: string }; identificationComptes: string[] } }
+
+const listCtx = (
+  answer: (year: number, page: number) => unknown,
+  since?: string
+): { ctx: CollectContext; posts: Post[] } => {
+  const posts: Post[] = []
+  const client = {
+    post: async (url: string, body: Post['body']) => {
+      posts.push({ url, body })
+
+      return answer(
+        Number(body.intervalleRecherche.dateDebut.slice(0, 4)),
+        Number(new URL(url).searchParams.get('page'))
+      )
+    }
+  }
+
+  return { ctx: { client, since, log: () => undefined } as unknown as CollectContext, posts }
 }
 
-test('parseCards / parseStatements read the detention array and the relevesListe envelope', () => {
-  expect(parseCards(CARDS)).toHaveLength(2)
+const yearsOf = (posts: Post[]): number[] => posts.map((p) => Number(p.body.intervalleRecherche.dateDebut.slice(0, 4)))
+
+test('parseCards reads the detention envelope and names each card', () => {
+  expect(parseCards(detention(CARDS))).toEqual([
+    { id: 'key-a', name: 'Carte Démo Or' },
+    { id: 'key-b', name: 'Carte Démo Prépayée' }
+  ])
   expect(parseCards({})).toEqual([])
-  expect(parseStatements(RELEVES_LISTE)).toHaveLength(3)
-  expect(parseStatements(null)).toEqual([])
+  expect(parseCards(null)).toEqual([])
 })
 
-test('encodeSignedForBody escapes only + and = (leaves / raw, matching the captured body)', () => {
-  expect(encodeSignedForBody('AbC+dE/fG=')).toBe('AbC%2BdE/fG%3D')
+test('parseCards tells cards of the same product apart by their last four digits', () => {
+  const twins = [card('key-a', 'Carte Démo Or', '1111'), card('key-b', 'Carte Démo Or', '2222')]
+
+  expect(parseCards(detention(twins)).map((c) => c.name)).toEqual(['Carte Démo Or 1111', 'Carte Démo Or 2222'])
 })
 
-test('buildStatementsTable yields a downloadable statements table (newest first), filename per card', () => {
-  const result = buildStatementsTable(CARDS, parseStatements(RELEVES_LISTE))
+test('relevesBodyForYear asks for one calendar year across every card', () => {
+  expect(relevesBodyForYear(2021, parseCards(detention(CARDS)))).toEqual({
+    nbreReleves: null,
+    intervalleRecherche: { dateDebut: '2021-01-01', dateFin: '2021-12-31' },
+    identificationComptes: ['key-a', 'key-b']
+  })
+})
+
+test('buildStatementsTable yields a downloadable table, newest first, with no account key in its rows', () => {
+  const result = buildStatementsTable([
+    { statementId: 'Carte Démo Or|2021-04-15', card: 'Carte Démo Or', date: '2021-04-15' },
+    { statementId: 'Carte Démo Or|2021-05-15', card: 'Carte Démo Or', date: '2021-05-15' }
+  ])
 
   expect(validateCapabilityResult(result)).toEqual([])
-  const view = result.views?.find((v) => v.type === 'table' && v.dataset === 'statements') as {
-    files?: Record<string, unknown>
+
+  const view = result.views?.find((v) => v.type === 'table') as { files?: Record<string, unknown> }
+
+  expect(view.files).toMatchObject({ name: 'name', source: { fetch: true }, ext: 'pdf', category: 'Relevés de carte' })
+
+  const ds = result.datasets.find((d) => d.id === 'statements')
+
+  if (ds?.shape !== 'table') {
+    throw new Error('expected statements table')
   }
 
-  // The download referer (CC_REFERER) is on transport.download, not on the files descriptor.
-  expect(view.files).toMatchObject({
-    name: 'name',
-    source: { url: 'downloadUrl' },
-    ext: 'pdf',
-    category: 'Relevés de carte'
-  })
-
-  const rows = (result.datasets.find((d) => d.id === 'statements') as unknown as { rows: Record<string, unknown>[] })
-    .rows
-
-  // Each statement accumulates in the ledger keyed by card + date + type.
-  const statements = result.datasets.find((d) => d.id === 'statements')
-
-  expect(statements?.shape === 'table' && statements.key).toEqual(['card', 'date', 'type'])
-
-  expect(rows).toHaveLength(3)
-  // newest first
-  expect(rows[0]).toMatchObject({
-    date: '2026-05-28',
-    card: 'Desjardins Remises World Elite Mastercard',
-    name: 'Relevé Desjardins Remises World Elite Mastercard 2026-05-28'
-  })
-  // the download URL carries the encodeURIComponent'd signed token + date
-  expect(String(rows[0].downloadUrl)).toContain('numeroCompteSigne=AbC%2BdE%2FfG%3D')
-  expect(String(rows[0].downloadUrl)).toContain('dateReleve=2026-05-28')
+  expect(ds.key).toEqual(['card', 'date'])
+  expect(ds.rows).toEqual([
+    { date: '2021-05-15', card: 'Carte Démo Or', name: 'Relevé Carte Démo Or 2021-05-15' },
+    { date: '2021-04-15', card: 'Carte Démo Or', name: 'Relevé Carte Démo Or 2021-04-15' }
+  ])
 })
 
-test('relevesBodyForYear builds a one-year window with the body-escaped signed token and the card role', () => {
-  const body = relevesBodyForYear(2021, CARDS) as {
-    dateDebut: string
-    dateFin: string
-    codeRolePartieEntente: string
-    compteListes: { numeroCompteJeton?: string; numeroCompteJetonSigne?: string }[]
-  }
-
-  expect(body.dateDebut).toBe('2021-01-01')
-  // dateFin is the NEXT Jan 1 — the shared boundary statement is deduped by buildStatementsTable
-  expect(body.dateFin).toBe('2022-01-01')
-  expect(body.codeRolePartieEntente).toBe('P')
-  // signed token is escaped for the BODY form (only + and =, / left raw)
-  expect(body.compteListes[0].numeroCompteJetonSigne).toBe('AbC%2BdE/fG%3D')
-})
-
-test('buildStatementsTable dedupes the same statement returned by two adjacent year windows', () => {
-  // The 2026-05-28 statement comes back twice (e.g. from the 2026 and 2025 boundary scans); uuidReleve
-  // is regenerated per call so it differs, but it's the SAME statement and must appear once.
-  const dupes = [
-    ...parseStatements(RELEVES_LISTE),
-    { numeroCompteJeton: '000000A000000000', dateReleve: '2026-05-28', typeReleve: 'Individuel', uuidReleve: 'other' }
-  ]
-  const result = buildStatementsTable(CARDS, dupes)
-
-  const rows = (result.datasets.find((d) => d.id === 'statements') as unknown as { rows: Record<string, unknown>[] })
-    .rows
-
-  expect(rows).toHaveLength(3)
-  expect(rows.filter((r) => r.date === '2026-05-28')).toHaveLength(1)
-})
-
-test('fetchAllStatements honours ctx.since — stops the back-scan below the watermark year and stamps statementId', async () => {
-  const requestedYears: number[] = []
-  const client = {
-    post: async (_url: string, body: { dateDebut: string }) => {
-      const year = Number(body.dateDebut.slice(0, 4))
-
-      requestedYears.push(year)
-
-      // A non-empty result every year keeps the scan going purely off the since-watermark, not the
-      // consecutive-empty-years heuristic.
-      return {
-        sommaireRelevesListe: [
-          { numeroCompteJeton: '000000A000000000', dateReleve: `${year}-06-01`, typeReleve: 'Individuel' }
-        ]
-      }
-    }
-  }
-  const ctx = { client, since: '2024-01-01', log: () => undefined } as unknown as CollectContext
-
-  const statements = await fetchAllStatements(ctx, CARDS)
-
-  expect(Math.min(...requestedYears)).toBe(2024)
-  expect(requestedYears).not.toContain(2023)
-  expect(statements.every((s) => s.statementId === `${s.numeroCompteJeton}|${s.dateReleve}|${s.typeReleve}`)).toBe(true)
-})
-
-test('fetchAllStatements walks every year back to CC_MIN_YEAR when ctx.since is undefined', async () => {
-  let calls = 0
-  const client = {
-    // Empty every year — the scan runs purely off CC_MIN_YEAR / the empty-years heuristic (disabled here by
-    // returning empty every time up to a bounded call count, since a real run would stop after 3 empties).
-    post: async () => {
-      calls++
-
-      return { sommaireRelevesListe: [] }
-    }
-  }
-  const ctx = { client, since: undefined, log: () => undefined } as unknown as CollectContext
-
-  await fetchAllStatements(ctx, CARDS)
-
-  // Stops after CC_MAX_EMPTY_YEARS (3) consecutive empty years, not immediately — proves no since-watermark
-  // short-circuited the walk.
-  expect(calls).toBe(3)
-})
-
-test('buildStatementsTable skips statements whose card (signed token) is unknown', () => {
-  const result = buildStatementsTable(
-    [],
-    [{ numeroCompteJeton: '000000A000000000', dateReleve: '2026-05-28', typeReleve: 'Individuel' }]
+test('fetchAllStatements follows pagination and resolves each statement to its card', async () => {
+  const thisYear = new Date().getUTCFullYear()
+  const { ctx } = listCtx((year, page) =>
+    year === thisYear
+      ? {
+          releves: [{ identificationCompte: page === 1 ? 'key-a' : 'key-b', dateReleve: `${year}-01-0${page}` }],
+          pagination: { pageSuivante: page === 1 }
+        }
+      : { releves: [], pagination: { pageSuivante: false } }
   )
 
-  expect((result.datasets.find((d) => d.id === 'statements') as unknown as { rows: unknown[] }).rows).toEqual([])
+  expect(await fetchAllStatements(ctx, parseCards(detention(CARDS)))).toEqual([
+    { statementId: `Carte Démo Or|${thisYear}-01-01`, card: 'Carte Démo Or', date: `${thisYear}-01-01` },
+    { statementId: `Carte Démo Prépayée|${thisYear}-01-02`, card: 'Carte Démo Prépayée', date: `${thisYear}-01-02` }
+  ])
+})
+
+test('fetchAllStatements stops the back-scan below the ctx.since year', async () => {
+  const sinceYear = new Date().getUTCFullYear() - 2
+  const { ctx, posts } = listCtx(
+    (year) => ({ releves: [{ identificationCompte: 'key-a', dateReleve: `${year}-06-01` }] }),
+    `${sinceYear}-01-01`
+  )
+
+  await fetchAllStatements(ctx, parseCards(detention(CARDS)))
+
+  expect(yearsOf(posts)).toEqual([sinceYear + 2, sinceYear + 1, sinceYear])
+})
+
+test('fetchAllStatements stops after a run of empty years', async () => {
+  const { ctx, posts } = listCtx(() => ({ releves: [] }))
+
+  await fetchAllStatements(ctx, parseCards(detention(CARDS)))
+
+  expect(posts).toHaveLength(3)
+})
+
+test('fetchAllStatements keeps what it gathered when an older year fails, but raises when it has nothing', async () => {
+  const thisYear = new Date().getUTCFullYear()
+  const failBelow = (floor: number) =>
+    listCtx((year) => {
+      if (year < floor) {
+        throw new Error('boom')
+      }
+
+      return { releves: [{ identificationCompte: 'key-a', dateReleve: `${year}-01-01` }] }
+    }).ctx
+  const cards = parseCards(detention(CARDS))
+
+  expect(await fetchAllStatements(failBelow(thisYear), cards)).toHaveLength(1)
+  await expect(fetchAllStatements(failBelow(thisYear + 1), cards)).rejects.toThrow('boom')
+})
+
+test('fetchAllStatements raises a 401 even mid-scan, so the dead session is reported', async () => {
+  const thisYear = new Date().getUTCFullYear()
+  const { ctx } = listCtx((year) => {
+    if (year < thisYear) {
+      throw Object.assign(new Error('unauthorized'), { status: 401 })
+    }
+
+    return { releves: [{ identificationCompte: 'key-a', dateReleve: `${year}-01-01` }] }
+  })
+
+  await expect(fetchAllStatements(ctx, parseCards(detention(CARDS)))).rejects.toThrow('unauthorized')
+})
+
+const fileCtx = (body: string): { ctx: CollectContext; requests: Record<string, unknown>[] } => {
+  const requests: Record<string, unknown>[] = []
+  const client = {
+    get: async () => detention(CARDS),
+    request: async (opts: Record<string, unknown>) => {
+      requests.push(opts)
+
+      return { status: 200, headers: {}, data: new TextEncoder().encode(body).buffer }
+    }
+  }
+
+  return { ctx: { client, log: () => undefined } as unknown as CollectContext, requests }
+}
+
+test('fetchStatementFile posts the statement under the card key AccèsD currently issues', async () => {
+  const { ctx, requests } = fileCtx('%PDF-1.4\nbody\n%%EOF')
+  const pdf = await fetchStatementFile(ctx, { card: 'Carte Démo Prépayée', date: '2021-05-15' })
+
+  expect(new TextDecoder().decode(pdf as Uint8Array)).toBe('%PDF-1.4\nbody\n%%EOF')
+  expect(requests).toHaveLength(1)
+  expect(requests[0]).toMatchObject({
+    method: 'POST',
+    responseType: 'arraybuffer',
+    body: [{ identificationCompte: 'key-b', dateReleve: '2021-05-15' }]
+  })
+})
+
+test('fetchStatementFile refuses a body that is not a PDF, and a card AccèsD no longer lists', async () => {
+  await expect(
+    fetchStatementFile(fileCtx('<html></html>').ctx, { card: 'Carte Démo Or', date: '2021-05-15' })
+  ).rejects.toThrow('did not download as a PDF')
+  await expect(fetchStatementFile(fileCtx('%PDF').ctx, { card: 'Carte Disparue', date: '2021-05-15' })).rejects.toThrow(
+    'Carte Disparue'
+  )
 })

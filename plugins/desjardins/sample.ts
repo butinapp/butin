@@ -6,7 +6,7 @@
 
 import type { SampleConfig, SampleGen } from '@butinapp/sdk/testing'
 
-import type { DesjComptesResponse, DesjStatementsBundle } from './main.js'
+import type { DesjComptesResponse, DesjStatement } from './main.js'
 
 // Format a dollar amount the way AccèsD does: "4 000,00 $" (space-grouped thousands, comma decimal, $ suffix).
 const frAmount = (n: number): string =>
@@ -72,33 +72,10 @@ export const sampleDesjardinsComptes = (g: SampleGen, _config: SampleConfig): De
   }
 }
 
-export const sampleDesjardinsStatements = (g: SampleGen, config: SampleConfig): DesjStatementsBundle => {
-  const primary = '000000A000000000'
-  const secondary = '111111B111111000'
-  const count = Math.min(config.documents, 36)
+export const sampleDesjardinsStatements = (g: SampleGen, config: SampleConfig): DesjStatement[] =>
+  g.repeat(Math.min(config.documents, 36), (i) => {
+    const card = i % 3 === 0 ? 'Carte prépayée de démo' : 'Carte de démo World Elite'
+    const date = `${g.monthsAgo(i).yearMonth}-01`
 
-  return {
-    cards: [
-      {
-        numeroCompteJeton: primary,
-        numeroCompteJetonSigne: 'AbC+dE/fG=',
-        descriptionLongue: 'Carte de démo World Elite',
-        descriptionCourte: 'Démo World Elite',
-        codeRolePartieEntente: 'P'
-      },
-      {
-        numeroCompteJeton: secondary,
-        numeroCompteJetonSigne: 'XyZ123=',
-        descriptionLongue: 'Carte prépayée de démo',
-        descriptionCourte: 'Prépayée démo',
-        codeRolePartieEntente: 'P'
-      }
-    ],
-    statements: g.repeat(count, (i) => ({
-      numeroCompteJeton: i % 3 === 0 ? secondary : primary,
-      dateReleve: `${g.monthsAgo(i).yearMonth}-01`,
-      typeReleve: 'Individuel',
-      uuidReleve: g.id('rel')
-    }))
-  }
-}
+    return { statementId: `${card}|${date}`, card, date }
+  })
