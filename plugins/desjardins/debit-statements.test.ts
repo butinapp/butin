@@ -158,6 +158,14 @@ test('parsePdfPath extracts the one-time D1/K download URL from the confirm resp
   )
 })
 
+test('parsePdfPath decodes the entities of a URL carried in an HTML attribute', () => {
+  const html = `<body onload="document.location='/coreleADReleve/secondaire/ObtenirReleveMensuelPDF.do?moveToken=false&amp;D1=FAKE%2FD1%3D&amp;K=FAKE%2BK%3D'"></body>`
+
+  expect(parsePdfPath(html)).toBe(
+    '/coreleADReleve/secondaire/ObtenirReleveMensuelPDF.do?moveToken=false&D1=FAKE%2FD1%3D&K=FAKE%2BK%3D'
+  )
+})
+
 test('parsePdfPath returns null when the confirm yielded no document', () => {
   expect(parsePdfPath('<html><body>Aucun relevé disponible.</body></html>')).toBeNull()
 })

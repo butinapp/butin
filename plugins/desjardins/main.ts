@@ -1,8 +1,8 @@
-import { defineCapability, definePlugin, type CollectContext } from '@butinapp/sdk'
+import { defineCapability, definePlugin, type CollectContext, type DocumentBytes } from '@butinapp/sdk'
 import { capabilityResult, record, table, type CapabilityResult, type Summary } from '@butinapp/sdk/data'
-import { asArray, byDayDesc, parseFrAmount, round2 } from '@butinapp/sdk/util'
+import { asArray, byDayDesc, isPdfBytes, parseFrAmount, round2 } from '@butinapp/sdk/util'
 
-import { collectDebitStatements, fetchDebitStatementFile } from './debit-statements.js'
+import { collectDebitStatements, extractPdf, fetchDebitStatementFile } from './debit-statements.js'
 import { sampleDesjardinsComptes, sampleDesjardinsStatements } from './sample.js'
 
 // Desjardins — AccèsD, the online portal of the Québec cooperative bank (accesd.desjardins.com). The
@@ -10,16 +10,11 @@ import { sampleDesjardinsComptes, sampleDesjardinsStatements } from './sample.js
 // account holdings in three "tiroirs" (drawers): bank accounts, cards/loans/margins, and
 // savings/investments — we replay it and normalize it into a holdings dashboard (the `accounts`
 // capability). A second `statements` capability pulls credit-card statements (relevés de carte de crédit)
-// as PDFs off the modern `gestionnaire-releve-carte-credit/v2` JSON API: list cards → list ALL statements
-// → download each PDF. The list call (`relevesListe`) accepts EITHER `{nbreReleve}` (last N) OR
-// `{dateDebut,dateFin}` (a window); the AccèsD UI pages ONE YEAR at a time (the server appears to cap the
-// window), so we walk backwards year-by-year from the current year to lift the WHOLE history, logging each
-// year's count and stopping after a run of empty years (see fetchAllStatements). (The bank-account / DEBIT
-// monthly statements ride the legacy `coreleADReleve` Struts flow — a multi-step popup with a one-time
+// as PDFs off the `releve-carte-credit/v1/adp` JSON API: list cards → list statements one calendar year at a
+// time, walking back from the current year → POST for each PDF. The bank-account / DEBIT monthly statements
+// ride the legacy `coreleADReleve` Struts flow — a multi-step popup with a one-time
 // `org.apache.struts.taglib.html.TOKEN` and ISO-8859-1 HTML, and one-time D1/K PDF tokens minted per
-// confirm — see debit-statements.ts, exposed as the `releves-compte` downloadable table. That legacy flow
-// is fragile and its final PDF GET is unconfirmed against a live account, so it's the part most in need of
-// a live-account check.)
+// confirm — see debit-statements.ts, exposed as the `releves-compte` downloadable table.
 //
 // AUTH is `spa-bearer` (two-host split). You sign in by hand at AccèsD (Identifiant + password + 2-step
 // verification); the SSO cookies (`atk_accesd` JWT, `ADAUTHORIZATION`, `JSESSIONID`, `infra`) are
@@ -55,11 +50,11 @@ const CURRENCY = 'CAD'
 
 // Credit-card statements (relevés de carte de crédit) live on a separate modern JSON API on the SPA host
 // (accesdc.mouv, note the trailing 'c'), so these are absolute URLs not subject to `transport.baseUrl`.
-const CC_BASE = `${SPA_ORIGIN}/api/distribution-libreservice/releveetdocument/gestionnaire-releve-carte-credit/v2`
-const CC_DETENTION = `${CC_BASE}/detention-carte-credit`
-const CC_RELEVES_LISTE = `${CC_BASE}/relevesListe`
-const CC_DOCUMENTS = `${CC_BASE}/documents`
-const CC_REFERER = `${SPA_ORIGIN}/credit/gestionnaire-releve/particulier/`
+const CC_BASE = `${SPA_ORIGIN}/api/distribution-libreservice/releveetdocument/releve-carte-credit/v1/adp`
+const CC_DETENTION = `${CC_BASE}/obtenirDetention`
+const CC_RELEVES = `${CC_BASE}/obtenirSommaireReleves`
+const CC_DOCUMENTS = `${CC_BASE}/obtenirDocuments`
+const CC_REFERER = `${SPA_ORIGIN}/credit/releve/particulier/consultation`
 
 // Per-host headers. The accesdc.mouv API calls are cross-origin XHRs the SPA fires from accesdc.mouv, so
 // they carry that Origin/Referer AND the SPA-minted Bearer (sendAuth default). The accesd.mouv account API
@@ -292,202 +287,179 @@ const buildAccountsResult = (raw: DesjComptesResponse): CapabilityResult => buil
 
 // --- documents: credit-card statements (relevés de carte de crédit) ---
 
-// One card from /detention-carte-credit (only the fields we read). The signed token authorizes the
-// statement reads; it is opaque and account-scoped.
-export type DesjCard = {
-  numeroCompteJeton?: string
-  numeroCompteJetonSigne?: string
-  descriptionLongue?: string
-  descriptionCourte?: string
-  codeRolePartieEntente?: string
+type RawCard = {
+  identificationCompte?: string
+  libelle?: string
+  carte?: { numeroCarteMasque?: string }
 }
 
-// One statement from /relevesListe → sommaireRelevesListe[].
-export type DesjStatement = {
-  numeroCompteJeton?: string
-  dateReleve?: string
-  typeReleve?: string
-  uuidReleve?: string
-  // Stable dedup/union identity synthesized by fetchAllStatements (jeton|dateReleve|typeReleve) — uuidReleve is
-  // regenerated per call, so it can't serve as the incremental capability's row id.
-  statementId?: string
+type RawStatementPage = {
+  releves?: { identificationCompte?: string; dateReleve?: string }[]
+  pagination?: { pageSuivante?: boolean }
 }
 
-export const parseCards = (res: unknown): DesjCard[] => asArray<DesjCard>(res)
+// `id` is the encrypted account key the statement calls take. AccèsD issues it per read, so it is resolved
+// fresh for each run and never stored; `name` is the card's durable identity.
+export type DesjCard = { id: string; name: string }
 
-export const parseStatements = (res: unknown): DesjStatement[] =>
-  asArray<DesjStatement>((res as { sommaireRelevesListe?: DesjStatement[] } | null)?.sommaireRelevesListe)
+export type DesjStatement = { statementId: string; card: string; date: string }
 
-// The signed account token is percent-escaped INSIDE the /relevesListe JSON body, but the browser only
-// escapes `+` and `=` there (it leaves `/` raw) — whereas the /documents query string uses full
-// encodeURIComponent. The server matches the token verbatim, so replicate the body form exactly.
-export const encodeSignedForBody = (s: string): string => s.replace(/\+/g, '%2B').replace(/=/g, '%3D')
+// Cards of the same product share a label, so those carry their last four digits to stay distinct.
+export const parseCards = (res: unknown): DesjCard[] => {
+  const raw = asArray<RawCard>((res as { detention?: { comptes?: RawCard[] } } | null)?.detention?.comptes)
 
-// The per-statement PDF download URL (the /documents query the original popup fired). The signed token is
-// percent-escaped with full encodeURIComponent here (the query string form, unlike encodeSignedForBody's
-// body form). The server matches it verbatim, so the host GETs this URL as-is (with the CC_REFERER below).
-const statementDownloadUrl = (jeton: string, signed: string, typeReleve: string, dateReleve: string): string =>
-  `${CC_DOCUMENTS}?numeroCompteJeton=${encodeURIComponent(jeton)}` +
-  `&numeroCompteSigne=${encodeURIComponent(signed)}` +
-  `&typeReleve=${encodeURIComponent(typeReleve)}&format=pdf&dateReleve=${encodeURIComponent(dateReleve)}`
+  return raw.flatMap((c) => {
+    if (!c.identificationCompte) {
+      return []
+    }
+
+    const label = c.libelle?.trim() || 'Carte'
+    const shared = raw.filter((other) => (other.libelle?.trim() || 'Carte') === label).length > 1
+
+    return [
+      { id: c.identificationCompte, name: shared ? `${label} ${c.carte?.numeroCarteMasque?.slice(-4) ?? ''}` : label }
+    ]
+  })
+}
 
 type DesjStatementRow = {
   date: string
   card: string
-  type: string
-  downloadUrl: string
   // Not a rendered column — carried for the download filename (the files `name` key).
   name: string
 }
 
-// Pure transform — fixture-tested. Cards + statements → a DOWNLOADABLE statements table (each row's PDF URL
-// is the file URL; the host downloads it via the shared engine with the CC_REFERER from transport.download —
-// no separate documents tab). The signed token is matched from the card list by account-token (statement rows
-// don't carry it); the card's long description rides on the row as the label + the download filename.
-export const buildStatementsTable = (cards: DesjCard[], statements: DesjStatement[]): CapabilityResult => {
-  const cardByJeton = new Map(cards.map((c) => [c.numeroCompteJeton ?? '', c]))
-  const rows: DesjStatementRow[] = []
-  const seen = new Set<string>()
-
-  for (const s of statements) {
-    const jeton = s.numeroCompteJeton ?? ''
-    const card = cardByJeton.get(jeton)
-    const signed = card?.numeroCompteJetonSigne
-
-    if (!jeton || !signed || !s.dateReleve) {
-      continue
-    }
-
-    const typeReleve = s.typeReleve ?? 'Individuel'
-    // Adjacent year-windows share their Jan-1 boundary, so the same statement can come back from two
-    // year scans — dedupe by account + date + type (uuidReleve is regenerated per call, not a stable key).
-    const key = `${jeton}|${s.dateReleve}|${typeReleve}`
-
-    if (seen.has(key)) {
-      continue
-    }
-
-    seen.add(key)
-
-    const cardName = card?.descriptionLongue || card?.descriptionCourte || jeton
-
-    rows.push({
-      date: s.dateReleve,
-      card: cardName,
-      type: typeReleve,
-      downloadUrl: statementDownloadUrl(jeton, signed, typeReleve, s.dateReleve),
-      name: `Relevé ${cardName} ${s.dateReleve}`
-    })
-  }
-
-  rows.sort(byDayDesc)
-
-  return capabilityResult({
+// Pure transform — fixture-tested. Statements → a downloadable table; fetchStatementFile resolves each row's PDF.
+export const buildStatementsTable = (statements: DesjStatement[]): CapabilityResult =>
+  capabilityResult({
     sections: [
       table<DesjStatementRow>({
         id: 'statements',
         columns: [
           { key: 'date', label: 'Date', role: 'timestamp' },
           { key: 'card', label: 'Carte', role: 'label' },
-          { key: 'type', label: 'Type', role: 'text' },
-          { key: 'downloadUrl', label: 'PDF', role: 'url' },
           { key: 'name', role: 'label', hidden: true }
         ],
-        rows,
-        // A statement is identified by its card + date + type (the same triple the dedup above keys on), so
-        // each statement accumulates once in the ledger.
-        key: ['card', 'date', 'type']
+        rows: statements.map(({ card, date }) => ({ date, card, name: `Relevé ${card} ${date}` })).sort(byDayDesc),
+        key: ['card', 'date']
       }).fileTable({
         title: 'Relevés de carte de crédit',
         name: 'name',
-        source: { url: 'downloadUrl' },
+        source: { fetch: true },
         ext: 'pdf',
         category: 'Relevés de carte'
       })
     ]
   })
-}
 
-// The relevesListe POST windows by year — `{dateDebut,dateFin}` over one calendar year. Pure (no IO) so
-// it's fixture-tested: the signed token is escaped for the BODY form (encodeSignedForBody), and the role
-// comes off the first card. dateFin is the NEXT Jan 1 (the boundary statement is deduped downstream).
 export const relevesBodyForYear = (year: number, cards: DesjCard[]): Record<string, unknown> => ({
-  dateDebut: `${year}-01-01`,
-  dateFin: `${year + 1}-01-01`,
-  codeRolePartieEntente: cards[0]?.codeRolePartieEntente ?? 'P',
-  compteListes: cards.map((c) => ({
-    numeroCompteJeton: c.numeroCompteJeton,
-    numeroCompteJetonSigne: encodeSignedForBody(c.numeroCompteJetonSigne ?? '')
-  }))
+  nbreReleves: null,
+  intervalleRecherche: { dateDebut: `${year}-01-01`, dateFin: `${year}-12-31` },
+  identificationComptes: cards.map((c) => c.id)
 })
 
-// AccèsD only serves card statements a few years back (for the recorded cards: to 2021) and windows by
-// year, so we scan backwards from the current year. We stop after CC_MAX_EMPTY_YEARS consecutive empty
-// years past the newest data (the account-opening / retention floor), at CC_MIN_YEAR, or — for an
-// incremental refresh — once the year drops below `ctx.since`'s year (that history is already in the kept
-// union). LOG every year's count (and any fetch error + the year it died on) so a future run can see
-// exactly how far back data went instead of re-probing blindly. CC_MIN_YEAR is a generous absolute floor
-// (AccèsD predates it).
-const CC_MIN_YEAR = 2000
+// AccèsD offers the current year and the ten before it. The scan ends early after CC_MAX_EMPTY_YEARS
+// consecutive empty years (the account-opening / retention floor), or — for an incremental refresh — once the
+// year drops below `ctx.since`'s year (that history is already in the kept union).
+const CC_YEARS_BACK = 10
 const CC_MAX_EMPTY_YEARS = 3
+const CC_PAGE_SIZE = 100
 
-// jeton|dateReleve|typeReleve is the statement's stable identity — uuidReleve is regenerated per call. The
-// `typeReleve` segment defaults the same way `buildStatementsTable`'s own dedup key does, so a statement missing
-// `typeReleve` gets the SAME identity here as it does there.
-const withStatementId = (s: DesjStatement): DesjStatement => ({
-  ...s,
-  statementId: `${s.numeroCompteJeton ?? ''}|${s.dateReleve ?? ''}|${s.typeReleve ?? 'Individuel'}`
-})
+const fetchYear = async (ctx: CollectContext, year: number, cards: DesjCard[]): Promise<DesjStatement[]> => {
+  const nameById = new Map(cards.map((c) => [c.id, c.name]))
+  const statements: DesjStatement[] = []
+
+  for (let page = 1, more = true; more; page++) {
+    const res = await ctx.client.post<RawStatementPage>(
+      `${CC_RELEVES}?page=${page}&itemsParPage=${CC_PAGE_SIZE}`,
+      relevesBodyForYear(year, cards),
+      CC_HEADERS
+    )
+    const releves = asArray<NonNullable<RawStatementPage['releves']>[number]>(res?.releves)
+
+    for (const { identificationCompte, dateReleve: date } of releves) {
+      const card = nameById.get(identificationCompte ?? '')
+
+      if (card && date) {
+        statements.push({ statementId: `${card}|${date}`, card, date })
+      } else {
+        ctx.log(`statements ${year}: skipped a statement with no matching card or date`)
+      }
+    }
+
+    more = releves.length > 0 && res.pagination?.pageSuivante === true
+  }
+
+  return statements
+}
 
 export const fetchAllStatements = async (ctx: CollectContext, cards: DesjCard[]): Promise<DesjStatement[]> => {
   const all: DesjStatement[] = []
   const currentYear = new Date().getUTCFullYear()
+  const oldestYear = Math.max(currentYear - CC_YEARS_BACK, ctx.since ? Number(ctx.since.slice(0, 4)) : 0)
   let consecutiveEmpty = 0
 
-  for (let year = currentYear; year >= CC_MIN_YEAR; year--) {
-    // ctx.since is undefined on a first run / forced full refetch, so every year is walked then.
-    if (ctx.since && year < Number(ctx.since.slice(0, 4))) {
-      break
-    }
-
+  for (let year = currentYear; year >= oldestYear && consecutiveEmpty < CC_MAX_EMPTY_YEARS; year--) {
     let list: DesjStatement[]
 
     try {
-      list = parseStatements(await ctx.client.post(CC_RELEVES_LISTE, relevesBodyForYear(year, cards), CC_HEADERS))
+      list = await fetchYear(ctx, year, cards)
     } catch (err) {
-      // A 401 mid-scan means the session died — surface it; anything else, log the year and stop the scan
-      // (we keep what we already gathered) so a retry has the exact failure point rather than guessing.
+      // A dead session, or a scan that gathered nothing, must fail the run rather than read as "no statements".
+      if ((err as { status?: number }).status === 401 || all.length === 0) {
+        throw err
+      }
+
       ctx.log(`statements ${year}: fetch failed, stopping back-scan`, { error: String(err) })
       break
     }
 
     ctx.log(`statements ${year}: ${list.length}`)
-
-    if (list.length > 0) {
-      all.push(...list.map(withStatementId))
-      consecutiveEmpty = 0
-    } else if (++consecutiveEmpty >= CC_MAX_EMPTY_YEARS) {
-      ctx.log(`statements: ${CC_MAX_EMPTY_YEARS} empty years in a row ending at ${year} — stopping back-scan`)
-      break
-    }
+    all.push(...list)
+    consecutiveEmpty = list.length > 0 ? 0 : consecutiveEmpty + 1
   }
 
   return all
 }
 
-export type DesjStatementsBundle = {
-  cards: DesjCard[]
-  statements: DesjStatement[]
-}
+const fetchCards = async (ctx: CollectContext): Promise<DesjCard[]> =>
+  parseCards(await ctx.client.get(CC_DETENTION, CC_HEADERS))
 
-const fetchStatements = async (ctx: CollectContext): Promise<DesjStatementsBundle> => {
-  const cards = parseCards(await ctx.client.get(CC_DETENTION, CC_HEADERS))
+const fetchStatements = async (ctx: CollectContext): Promise<DesjStatement[]> => {
+  const cards = await fetchCards(ctx)
 
   if (cards.length === 0) {
     throw new Error('Desjardins: no credit cards found — open the connection and sign in to AccèsD again.')
   }
 
-  return { cards, statements: await fetchAllStatements(ctx, cards) }
+  return fetchAllStatements(ctx, cards)
+}
+
+export const fetchStatementFile = async (ctx: CollectContext, row: Record<string, unknown>): Promise<DocumentBytes> => {
+  const name = String(row.card)
+  const date = String(row.date)
+  const card = (await fetchCards(ctx)).find((c) => c.name === name)
+
+  if (!card) {
+    throw new Error(`Desjardins: AccèsD no longer lists the card "${name}" — refresh the statements and retry.`)
+  }
+
+  // A single-statement request answers with the PDF itself; several statements come back as one zip.
+  const res = await ctx.client.request<ArrayBuffer>({
+    url: CC_DOCUMENTS,
+    method: 'POST',
+    headers: CC_HEADERS,
+    body: [{ identificationCompte: card.id, dateReleve: date }],
+    responseType: 'arraybuffer',
+    cache: false
+  })
+  const pdf = extractPdf(new Uint8Array(res.data))
+
+  if (!isPdfBytes(pdf)) {
+    throw new Error(`Desjardins: statement ${name} ${date} did not download as a PDF (${pdf.length} bytes).`)
+  }
+
+  return pdf
 }
 
 // French-canonical plugin → ships an `en` map for its banking vocabulary (passes through under a French app).
@@ -562,10 +534,9 @@ export const desjardinsPlugin = definePlugin({
       'Accept-Language': 'fr',
       Accept: '*/*'
     },
-    // The credit-card /documents endpoint 403s without the gestionnaire-releve referer. concurrency:1
-    // because the legacy debit flow drives ONE stateful AccèsWeb session (Struts token + modale state)
-    // per download — serial, no clobbering (the credit-card URL GETs serialize harmlessly alongside).
-    download: { referer: CC_REFERER, concurrency: 1 }
+    // The legacy debit flow drives ONE stateful AccèsWeb session (Struts token + modale state) per download —
+    // serial, no clobbering (the credit-card downloads serialize harmlessly alongside).
+    download: { concurrency: 1 }
   },
   capabilities: [
     defineCapability({
@@ -575,18 +546,17 @@ export const desjardinsPlugin = definePlugin({
       build: buildAccountsResult,
       sample: sampleDesjardinsComptes
     }),
-    // The credit-card statements aren't a separate documents tab — this table is downloadable (its
-    // downloadUrl column carries each statement's PDF endpoint; the host downloads via the shared engine).
     defineCapability({
       id: 'statements',
       label: 'Relevés de carte',
       fetch: fetchStatements,
-      build: (raw) => buildStatementsTable(raw.cards, raw.statements),
+      build: buildStatementsTable,
       sample: sampleDesjardinsStatements,
+      fetchFile: fetchStatementFile,
       // Incremental: a refresh re-walks only the recent window + any newer years (fetchAllStatements honours
       // ctx.since); the kept union retains the full history, and build runs over all of it. 45d covers a
       // statement AccèsD posts a little late for the prior period.
-      incremental: { listKey: 'statements', id: 'statementId', timestamp: 'dateReleve', window: { days: 45 } }
+      incremental: { id: 'statementId', timestamp: 'date', window: { days: 45 } }
     }),
     // Bank-account (debit) monthly statements via the legacy coreleADReleve flow — a downloadable table that
     // lists every available month and fetches each PDF on demand (see debit-statements.ts). The fetch half

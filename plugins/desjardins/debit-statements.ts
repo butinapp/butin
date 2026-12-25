@@ -190,10 +190,12 @@ export const buildConfirmBody = (form: SelectionForm, ref: DebitStatementRef): s
 }
 
 // The confirm response triggers the download via location='…/ObtenirReleveMensuelPDF.do?…&D1=…&K=…'.
-// Return that path (already percent-encoded in the HTML) verbatim, or null when the confirm yielded no
-// document (e.g. a validation message instead of a download).
+// Return that path, or null when the confirm yielded no document (e.g. a validation message instead of a
+// download). The location can sit in an HTML attribute (`<body onload="…">`), where its `&` separators are
+// written `&amp;` — left encoded, the server reads an `amp;D1` parameter and never sees the token.
 export const parsePdfPath = (html: string): string | null =>
-  html.match(/\/coreleADReleve\/secondaire\/ObtenirReleveMensuelPDF\.do\?[^'"\s\\]+/)?.[0] ?? null
+  html.match(/\/coreleADReleve\/secondaire\/ObtenirReleveMensuelPDF\.do\?[^'"\s\\]+/)?.[0].replaceAll('&amp;', '&') ??
+  null
 
 // ObtenirReleveMensuelPDF.do hands the statement back wrapped in a Java-serialized byte[] (stream header
 // `AC ED 00 05 … [B`), not a raw application/pdf. The real document sits inside, from its `%PDF` magic to
