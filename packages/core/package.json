@@ -37,8 +37,8 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@tanstack/react-query-devtools": "^5.108.7",
-    "@tanstack/react-router-devtools": "^1.167.5",
+    "@tanstack/react-query-devtools": "^5.109.0",
+    "@tanstack/react-router-devtools": "^1.167.7",
     "@testing-library/jest-dom": "catalog:",
     "@testing-library/react": "catalog:",
     "@testing-library/user-event": "catalog:",
@@ -46,14 +46,14 @@
     "@types/luxon": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
-    "@vitejs/plugin-react": "^6.3.1",
-    "electron": "^45.8.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "jsdom": "catalog:",
     "tailwindcss": "catalog:",
     "tw-animate-css": "^1.5.0",
-    "vite": "^8.4.4",
+    "vite": "^8.4.6",
     "vitest": "catalog:"
   }
 }
